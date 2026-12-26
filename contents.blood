@@ -51,12 +51,12 @@ pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
     }
     let copied = copies(d, found, ranges, sum)
     if files.len() > 0 { p.parts = place(p.parts, files) }
-    if copied >= LEAST_COPY { p.cuts.push(inside.Cut { what: "Repeated data", why: "the same bytes, more than once", how: "rebuild", saves: copied }) }
+    if copied >= LEAST_COPY { p.cuts.push(inside.Cut { what: "Repeated data", why: "the same bytes, more than once", how: "rebuild", saves: copied, of: .Some(.Data) }) }
     // On a Mac some places that get filled in look just as empty, and which ones isn't looked at.
     if p.format == "ELF" && empty.len() > 0 { empty = inside.elf.really_empty(d, empty) } else if p.format == "Mach-O" { empty.clear() }
     let zeros: u64 = 0
     for (from, to) in empty { zeros += to - from }
-    if zeros >= LEAST_ZEROS { p.cuts.push(inside.Cut { what: "Runs of zeros", why: "long empty stretches", how: "rebuild", saves: zeros }) }
+    if zeros >= LEAST_ZEROS { p.cuts.push(inside.Cut { what: "Runs of zeros", why: "long empty stretches", how: "rebuild", saves: zeros, of: .Some(.Data) }) }
 }
 
 /// Cuts files out of the parts they are in. A file that isn't inside one part is left alone.

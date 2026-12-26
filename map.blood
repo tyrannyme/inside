@@ -1,0 +1,147 @@
+/// Draws a program as a map: a bigger box takes more of the file, and what could go is red.
+namespace inside.map
+
+pub struct Box { name: str, size: u64, color: (u64, u64, u64), inner: Vec<Box> = [] }
+
+@derive(Copy) struct Area { x: u64, y: u64, w: u64, h: u64 }
+
+/// One letter's place on the screen.
+@derive(Copy) struct Cell { letter: std.text.Char, color: (u64, u64, u64), edge: bool = false, strong: bool = false }
+
+pub const RED: (u64, u64, u64) = (178, 42, 38)
+
+pub fn color(k: inside.Kind) -> (u64, u64, u64) {
+    match k {
+        .Code => (44, 74, 107), .Data => (38, 94, 98), .Embedded => (84, 72, 124), .Resources => (108, 72, 116), .Loading => (62, 82, 98), .Unwinding => (54, 68, 82),
+        .Names => (120, 76, 60), .Debug => (120, 60, 54), .Notes => (88, 80, 72), .Headers => (70, 74, 82), .Signature => (60, 92, 74), .Added => (128, 96, 44), .Padding => (52, 54, 58), .Unknown => (140, 60, 112),
+    }
+}
+
+/// Everything in the file as boxes, each byte in one of them.
+fn boxes(d: [u8], p: inside.Program) -> Vec<Box> {
+    let out: Vec<Box> = []
+    let elsewhere: u64 = 0
+    for c in p.cuts { if c.of is .None { elsewhere += c.saves } }
+    if elsewhere > 0 { out.push(Box { name: "other processors", size: elsewhere, color: RED }) }
+    for k in inside.screen.kinds() {
+        let size = if elsewhere > 0 { p.total_here(k) } else { p.total(k) }
+        if size == 0 { continue }
+        let tint = color(k)
+        let inner: Vec<Box> = []
+        let left = size
+        for c in p.cuts {
+            if c.of != .Some(k) { continue }
+            let gone = std.num.min(c.saves, left)
+            left -= gone
+            if gone > 0 { inner.push(Box { name: std.text.ascii_lower_str(c.what), size: gone, color: RED }) }
+        }
+        if k == .Code && inside.summary.tells(p) {
+            for o in inside.summary.owners(d, p) {
+                if o.name == "" || o.size > left { continue }
+                left -= o.size
+                inner.push(Box { name: o.name.clone(), size: o.size, color: tint })
+            }
+            // Slightly different shades keep neighbours apart.
+            for i in 0..inner.len() { if inner[i].color != RED { inner[i].color = shade(tint, i % 4) } }
+        }
+        let name = if k == .Code && inner.len() > 0 { "other code" } else { std.text.ascii_lower_str(inside.screen.label(k)) }
+        if left > 0 { inner.push(Box { name, size: left, color: tint }) }
+        inner.sort_by() { a, b => b.size.cmp(a.size) }
+        out.push(Box { name: "", size, color: tint, inner })
+    }
+    out.sort_by() { a, b => b.size.cmp(a.size) }
+    out
+}
+
+fn shade(c: (u64, u64, u64), step: u64) -> (u64, u64, u64) { (c.0 + step * 9, c.1 + step * 11, c.2 + step * 13) }
+
+pub fn draw(d: [u8], p: inside.Program, l: inside.screen.Look) -> str {
+    let w = l.width - 1
+    let h: u64 = 13
+    let cells: Vec<Cell> = Vec.filled(w * h, Cell { letter: std.text.Char(32), color: color(.Padding) })
+    lay(boxes(d, p), Area { x: 0, y: 0, w, h }, w, mut cells)
+    let out = ""
+    for y in 0..h {
+        let now = "" // the colours that are on, so they're only written when they change
+        for x in 0..w {
+            let c = cells[y * w + x]
+            let want = if c.edge { paint(l, 38, c.color) } else { "${paint(l, 48, c.color)};${if c.strong { "1;38;5;255" } else { "22;38;5;252" }}" }
+            if want != now { out.push("\u{1b}[0;${want}m"); now = want }
+            std.text.push_char(mut out, c.letter)
+        }
+        out.push("\u{1b}[0m\n")
+    }
+    out
+}
+
+fn paint(l: inside.screen.Look, where: u64, c: (u64, u64, u64)) -> str {
+    if l.rich { return "$where;2;${c.0};${c.1};${c.2}" }
+    // The nearest of the 6 by 6 by 6 colours that older terminals have.
+    "$where;5;${16 + 36 * near(c.0) + 6 * near(c.1) + near(c.2)}"
+}
+
+fn near(v: u64) -> u64 { if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 } }
+
+/// Splits boxes into two halves of about the same weight, and the area with them, until each has its own.
+fn lay(all: Vec<Box>, a: Area, w: u64, mut cells: Vec<Cell>) {
+    if all.len() == 0 || a.w == 0 || a.h == 0 { return }
+    if all.len() == 1 {
+        if all[0].inner.len() > 0 { lay(all[0].inner, a, w, mut cells) } else { fill(all[0], a, w, mut cells) }
+        return
+    }
+    let sum: u64 = 0
+    for b in all { sum += b.size }
+    let first: u64 = 0
+    let cut: u64 = 0
+    while cut + 1 < all.len() && (cut == 0 || first + all[cut].size / 2 < sum / 2) { first += all[cut].size; cut += 1 }
+    let share = first.to_f64() / sum.to_f64()
+    let some = all.view_of()[0..cut].to_vec()
+    let others = all.view_of()[cut..all.len()].to_vec()
+    // A letter is about twice as tall as it's wide.
+    if a.w > a.h * 2 {
+        let part = (a.w.to_f64() * share + 0.5).to_u64()
+        lay(some, Area { w: part, ..a }, w, mut cells)
+        lay(others, Area { x: a.x + part, w: a.w - part, ..a }, w, mut cells)
+    } else {
+        let part = (a.h.to_f64() * share + 0.5).to_u64()
+        lay(some, Area { h: part, ..a }, w, mut cells)
+        lay(others, Area { y: a.y + part, h: a.h - part, ..a }, w, mut cells)
+    }
+}
+
+fn fill(b: Box, a: Area, w: u64, mut cells: Vec<Cell>) {
+    for y in 0..a.h {
+        for x in 0..a.w {
+            // Thin gaps along the top and the right, where the box leaves an eighth of a letter open.
+            let top = y == 0 && a.y > 0 && a.h > 1
+            let right = x + 1 == a.w && a.w > 1
+            cells[(a.y + y) * w + a.x + x] = Cell { letter: std.text.Char(if top { 0x2587u32 } else if right { 0x2589u32 } else { 32u32 }), color: b.color, edge: top || right }
+        }
+    }
+    if a.w < 5 { return }
+    let line = if a.h > 1 { a.y + 1 } else { a.y }
+    let room = a.w - 2
+    let size = inside.screen.bytes(b.size)
+    let both = "${b.name} $size"
+    if a.h > 2 {
+        label(b.name, room, a.x + 1, line, w, mut cells)
+        if size.len() <= room { write(size, a.x + 1, line + 1, false, w, mut cells) }
+    } else if inside.screen.columns(both) <= room {
+        write(b.name, a.x + 1, line, true, w, mut cells)
+        write(size, a.x + 2 + inside.screen.columns(b.name), line, false, w, mut cells)
+    } else { label(b.name, room, a.x + 1, line, w, mut cells) }
+}
+
+/// Half a name says nothing, so a small box has none.
+fn label(name: str, room: u64, x: u64, y: u64, w: u64, mut cells: Vec<Cell>) {
+    if inside.screen.columns(name) <= room || room >= 9 { write(inside.screen.fit(name, room), x, y, true, w, mut cells) }
+}
+
+fn write(text: str, x: u64, y: u64, strong: bool, w: u64, mut cells: Vec<Cell>) {
+    let i = y * w + x
+    for c in text.chars() {
+        cells[i].letter = c
+        cells[i].strong = strong
+        i += 1
+    }
+}

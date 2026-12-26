@@ -13,9 +13,14 @@ pub struct Comparison {
     parts: Vec<Change> = []
     /// Where code is from, going by names.
     owners: Vec<Change> = []
+    /// Libraries, crates and modules named in the files whose versions differ, or that are only in one.
+    made_of: Vec<Update> = []
     loads_more: Vec<str> = []
     loads_less: Vec<str> = []
 }
+
+/// Something a program is made of, with its versions in both. Empty where it isn't there.
+pub struct Update { name: str, before: str, after: str }
 
 pub fn Change.by(c: Change) -> i64 { (c.after ?? 0).to_i64() - (c.before ?? 0).to_i64() }
 
@@ -31,9 +36,33 @@ pub fn between(a: [u8], p: inside.Program, b: [u8], q: inside.Program) -> Compar
         c.owners = by_name(owner_sizes(a, p), owner_sizes(b, q))
     }
     c.parts = by_name(part_sizes(p), part_sizes(q))
+    c.made_of = made_of(p.traces, q.traces)
     for l in q.libraries { if !loads(p, l.name) { c.loads_more.push(l.name.clone()) } }
     for l in p.libraries { if !loads(q, l.name) { c.loads_less.push(l.name.clone()) } }
     c
+}
+
+/// The versions of everything named, side by side.
+fn made_of(old: Vec<inside.traces.Trace>, new: Vec<inside.traces.Trace>) -> Vec<Update> {
+    let before = versions(old)
+    let after = versions(new)
+    let out: Vec<Update> = []
+    after.for_each() { name, v => { if (before.get_cloned(name) ?? "") != v { out.push(Update { name: name.clone(), before: before.get_cloned(name) ?? "", after: v.clone() }) } } }
+    before.for_each() { name, v => { if after.get_cloned(name) is .None { out.push(Update { name: name.clone(), before: v.clone(), after: "" }) } } }
+    out.sort_by() { a, b => a.name.cmp(b.name) }
+    out
+}
+
+fn versions(all: Vec<inside.traces.Trace>) -> std.OrderedMap<str, str> {
+    let sorted = [t.clone() for t in all if t.what != .Home]
+    sorted.sort_by() { a, b => a.version.cmp(b.version) }
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for t in sorted {
+        let own = if t.version == "" { "there" } else { t.version.clone() }
+        let had = out.get_cloned(t.name) ?? ""
+        out.insert(t.name.clone(), if had == "" { own } else { "$had and $own" })
+    }
+    out
 }
 
 fn named(p: inside.Program) -> u64 {
@@ -163,18 +192,31 @@ pub fn show(from: str, p: inside.Program, to: str, q: inside.Program, c: Compari
 
     if c.blind != "" {
         out.push("\n${l.paint(DIM, c.blind)}\n")
-        out.push(list(c.parts, "Changed parts", l, 12, all) { x => true })
+        out.push(list(c.parts, "Changed parts", l, 12, all) { _ => true })
     } else {
         out.push(list(c.things, "Grew", l, 6, all) { x => x.before.is_some() && x.by() > 0 })
         out.push(list(c.things, "New", l, 6, all) { x => x.before.is_none() })
         out.push(list(c.things, "Shrank", l, 6, all) { x => x.after.is_some() && x.by() < 0 })
         out.push(list(c.things, "Gone", l, 6, all) { x => x.after.is_none() })
         if c.things.len() == 0 { out.push("\n${l.paint(DIM, "Every function and named piece of data has the same size in both.")}\n") }
-        if c.owners.len() > 1 { out.push(list(c.owners, "By where the code is from", l, 5, all) { x => true }) }
+        if c.owners.len() > 1 { out.push(list(c.owners, "By where the code is from", l, 5, all) { _ => true }) }
     }
+    out.push(updates(c.made_of, l, all))
     if c.loads_more.len() + c.loads_less.len() > 0 { out.push("\n") }
     if c.loads_more.len() > 0 { out.push("${l.paint(MORE, "Now also loads:")} ${inside.screen.wrap(std.text.join(c.loads_more, ", "), l.width - 17, 2)}\n") }
     if c.loads_less.len() > 0 { out.push("${l.paint(LESS, "No longer loads:")} ${inside.screen.wrap(std.text.join(c.loads_less, ", "), l.width - 18, 2)}\n") }
+    out
+}
+
+fn updates(all: Vec<Update>, l: inside.screen.Look, whole: bool) -> str {
+    if all.len() == 0 { return "" }
+    let out = "\n${l.paint(BOLD, "Made of other things")}  ${l.paint(DIM, "libraries, crates, modules and tools named in the files")}\n"
+    for i in 0..all.len() {
+        if i == 10 && !whole { out.push("  ${l.paint(DIM, "and ${all.len() - i} more")}\n"); break }
+        let u = all[i]
+        let how = if u.before == "" { l.paint(MORE, if u.after == "there" { "new" } else { "new, ${u.after}" }) } else if u.after == "" { l.paint(LESS, if u.before == "there" { "gone" } else { "gone, was ${u.before}" }) } else { "${u.before} → ${u.after}" }
+        out.push("  ${inside.screen.left(inside.screen.fit(u.name, 28), 28)}  $how\n")
+    }
     out
 }
 

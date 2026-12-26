@@ -1,13 +1,13 @@
 /// Shows one program on one screen.
 namespace inside.screen
 
-/// How wide the screen is, and whether it takes colours.
-@derive(Copy) pub struct Look { width: u64 = 80, color: bool = false }
+/// How wide the screen is, and whether it takes colours: a few, or all of them.
+@derive(Copy) pub struct Look { width: u64 = 80, color: bool = false, rich: bool = false }
 
 const BOLD: str = "1"
 const DIM: str = "38;5;245"
 const RED: str = "38;5;203"
-const GREEN: str = "38;5;114"
+const AMBER: str = "38;5;179"
 
 pub fn Look.paint(l: Look, code: str, text: str) -> str { if l.color && text != "" { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
 
@@ -133,13 +133,6 @@ fn explain(k: inside.Kind) -> str {
     }
 }
 
-fn color(k: inside.Kind) -> str {
-    match k {
-        .Code => "38;5;75", .Data => "38;5;79", .Embedded => "38;5;141", .Resources => "38;5;176", .Loading => "38;5;68", .Unwinding => "38;5;66", .Names => "38;5;179",
-        .Debug => "38;5;173", .Notes => "38;5;144", .Headers => "38;5;103", .Signature => "38;5;108", .Added => "38;5;139", .Padding => "38;5;240", .Unknown => RED,
-    }
-}
-
 pub fn kinds() -> Vec<inside.Kind> { [.Code, .Data, .Embedded, .Resources, .Loading, .Unwinding, .Names, .Debug, .Notes, .Headers, .Signature, .Added, .Padding, .Unknown] }
 
 /// The technical names of the parts of one kind, biggest first, each once.
@@ -183,52 +176,100 @@ pub fn file_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-/// One line for the whole file, every kind in its own colour.
-fn bar(p: inside.Program, l: Look) -> str {
-    let cells = l.width - 1
-    let out = ""
-    let sum: u64 = 0
-    let done: u64 = 0
-    for k in kinds() {
-        sum += p.total(k)
-        let to = if p.size == 0 { 0 } else { (sum.to_f64() / p.size.to_f64() * cells.to_f64() + 0.5).to_u64() }
-        if to > done { out.push(l.paint(color(k), "█".repeat(to - done))); done = to }
+fn part(n: u64, p: inside.Program) -> u64 { n.saturating_mul(100) / p.size }
+
+/// The one thing worth knowing first.
+fn headline(p: inside.Program) -> str {
+    let gone: u64 = 0
+    for c in p.cuts { gone += c.saves }
+    if p.size == 0 { return "" }
+    if part(gone, p) >= 10 { return "${percent(gone, p.size)} of it could go. ${bytes(p.size - std.num.min(gone, p.size))} would do the same." }
+    if part(p.total(.Added), p) >= 50 {
+        let names = technical(p, .Added)
+        return "${percent(p.total(.Added), p.size)} of it isn't the program, but something added to its end${if names.len() > 0 { ": ${names[0]}" } else { "" }}."
     }
-    "$out\n"
+    if part(p.total(.Embedded), p) >= 40 {
+        let count: u64 = 0
+        for x in p.parts { if x.kind == .Embedded { count += 1 } }
+        return "${percent(p.total(.Embedded), p.size)} of it is files packed inside: ${commas(count)} of them."
+    }
+    let most = inside.Kind.Code
+    for k in kinds() { if p.total(k) > p.total(most) { most = k } }
+    let rest = if gone == 0 { "Nothing here could go." } else if part(gone, p) == 0 { "Almost nothing could go." } else { "${percent(gone, p.size)} could go." }
+    "${percent(p.total(most), p.size)} of it is ${std.text.ascii_lower_str(label(most))}. $rest"
+}
+
+/// Red is for what could go, as on the map.
+fn square(l: Look, p: inside.Program, k: inside.Kind) -> str {
+    for c in p.cuts { if c.of == .Some(k) && c.saves * 2 > p.total(k) { return l.paint(RED, "■") } }
+    let (r, g, b) = inside.map.color(k)
+    l.paint(if l.rich { "38;2;${r + 40};${g + 40};${b + 40}" } else { "38;5;245" }, "■")
 }
 
 pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     let out = title(path, p, l)
-    if l.color { out.push("\n${bar(p, l)}") }
+    out.push("${headline(p)}\n")
+    if l.color && !(p.size == 0) { out.push("\n${inside.map.draw(d, p, l)}") }
     out.push("\n")
+    // Crumbs share a line, except bytes that nothing explains.
+    let crumbs: Vec<str> = []
+    let crumbs_size: u64 = 0
+    for k in kinds() { if is_crumb(p, k) { crumbs.push(std.text.ascii_lower_str(label(k))); crumbs_size += p.total(k) } }
     for k in kinds() {
         let size = p.total(k)
-        if size == 0 { continue }
+        if size == 0 || (!all && crumbs.len() > 1 && is_crumb(p, k)) { continue }
         let names = if k == .Embedded { files_inside(p) } else { technical(p, k) }
         let text = explain(k)
         if k == .Added && names.len() > 0 { text = names[0].clone() }
         let room = l.width.saturating_sub(33)
-        let row = "${l.paint(color(k), "■")} ${left(label(k), 13)}${right(bytes(size), 8)}${right(percent(size, p.size), 6)}  "
+        let row = "${square(l, p, k)} ${left(label(k), 13)}${right(bytes(size), 8)}${right(percent(size, p.size), 6)}  "
         if k == .Embedded { row.push(l.paint(DIM, whole(names, room, ", "))) }
         else if k == .Added || k == .Headers || k == .Padding { row.push(l.paint(DIM, fit(text, room))) }
         else { row.push("${l.paint(DIM, left(text, 30))}${l.paint(DIM, whole(names, room.saturating_sub(30), " "))}") }
         out.push("${row.trim_end()}\n")
     }
+    if !all && crumbs.len() > 1 { out.push("${l.paint(DIM, "■")} ${left("The rest", 13)}${right(bytes(crumbs_size), 8)}${right(percent(crumbs_size, p.size), 6)}  ${l.paint(DIM, whole(crumbs, l.width - 33, ", "))}\n") }
     if p.memory >= 1000000 { out.push("  ${l.paint(DIM, "Sets aside ${bytes(p.memory)} more of memory when it starts.")}\n") }
+    out.push(traces(p, l, all))
     out.push(functions(d, p, l, all))
     out.push(libraries(p, l))
     out.push(cuts(p, l))
     if p.remarks.len() > 0 { out.push("\n") }
-    for r in p.remarks { out.push("${l.paint("38;5;179", "!")} ${wrap(r, l.width - 1, 2)}\n") }
+    for r in p.remarks { out.push("${l.paint(AMBER, "!")} ${wrap(r, l.width - 1, 2)}\n") }
     out
+}
+
+fn is_crumb(p: inside.Program, k: inside.Kind) -> bool { let n = p.total(k); n > 0 && k != .Unknown && n.saturating_mul(200) < p.size }
+
+fn versions(ts: Vec<inside.traces.Trace>, most: u64) -> str {
+    some([(if t.version == "" { t.name.clone() } else { "${t.name} ${t.version}" }) for t in ts], most)
+}
+
+fn trace_row(l: Look, label: str, text: str) -> str { "  ${l.paint(DIM, left(label, 13))}${wrap(text, l.width - 1, 15)}\n" }
+
+/// What the file says about itself, stripped or not.
+fn traces(p: inside.Program, l: Look, all: bool) -> str {
+    let rows = ""
+    let libraries = inside.traces.of(p.traces, .Library)
+    let tools = inside.traces.of(p.traces, .Tool)
+    let homes = inside.traces.of(p.traces, .Home)
+    if libraries.len() > 0 { rows.push(trace_row(l, "Libraries", versions(libraries, if all { libraries.len() } else { 10u64 }))) }
+    for (what, label) in [(inside.traces.What.Crate, "Rust crates"), (inside.traces.What.Module, "Go modules")] {
+        let ts = inside.traces.of(p.traces, what)
+        if ts.len() == 0 { continue }
+        let twice = inside.traces.doubled(ts)
+        rows.push(trace_row(l, label, "${commas(ts.len())}${if twice > 0 { ", $twice of them in more than one version" } else { "" }}: ${versions(ts, if all { ts.len() } else { 5u64 })}"))
+    }
+    if tools.len() > 0 { rows.push(trace_row(l, "Made with", versions(tools, 5))) }
+    if homes.len() > 0 { rows.push(trace_row(l, "Home folders", some(["${h.name} (${commas(h.times)} ${if h.times == 1 { "time" } else { "times" }})" for h in homes], if all { homes.len() } else { 3u64 }))) }
+    if rows == "" { "" } else { "${heading(l, "Named inside", if p.stripped { "stripping leaves these in" } else { "" })}$rows" }
 }
 
 fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     let count: u64 = 0
     let named: u64 = 0
     let known: u64 = 0
-    let known_names: u64 = 0
-    for s in p.symbols { if s.code { count += 1; known += s.size; if s.name_len > 0 { named += 1; known_names += s.size } } }
+    for s in p.symbols { if s.code { count += 1; known += s.size; if s.name_len > 0 { named += 1 } } }
     let hidden = p.stripped && p.what != "kernel module"
     let code = p.total_here(.Code)
     // A few leftovers of the C library say nothing about the program.
@@ -237,9 +278,13 @@ fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
             else if hidden { "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "hidden: this file was stripped of their names and places")}\n" } else { "" }
     }
     let note = if known < code / 10 * 9 { "${commas(count)} known, ${percent(known, code)} of the code" } else if !hidden { "${commas(count)} in all" } else if named == 0 { "${commas(count)}, names stripped" } else { "${commas(count)}, only ${commas(named)} still named" }
+    let rows = biggest_rows(p, true, if all { count } else { 6 })
+    // Without a name, a function is only a number.
+    let nameless: u64 = 0
+    for s in rows { if s.name_len == 0 { nameless += 1 } }
+    if !all && nameless * 2 > rows.len() { return "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "$note. The biggest is ${bytes(rows[0].size)}.")}\n" }
     let out = heading(l, "Biggest functions", note)
-    let most: u64 = if all { count } else { 8 }
-    for s in biggest_rows(p, true, most) { out.push(row(l, s.size, p.size, inside.summary.name_of(d, s))) }
+    for s in rows { out.push(row(l, s.size, p.size, inside.summary.name_of(d, s))) }
 
     let data = inside.summary.biggest(p, false, if all { p.symbols.len() + 1 } else { 3u64 })
     if data.len() > 0 && data[0].size >= 1000 {
@@ -248,8 +293,8 @@ fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     }
 
     // Who the code is from, when at least two are named.
-    let owners = inside.summary.owners(d, p)
-    if known_names >= code / 2 && owners.len() >= 2 {
+    let owners = if inside.summary.tells(p) { inside.summary.owners(d, p) } else { [] }
+    if owners.len() >= 2 {
         out.push(heading(l, "Code by where it's from", "going by names"))
         let shown: u64 = 0
         for o in owners {
@@ -284,8 +329,8 @@ fn libraries(p: inside.Program, l: Look) -> str {
     }
     if names.len() > 0 { out.push("  ${wrap(some(names, 18), l.width - 1, 2)}\n") }
     if late.len() > 0 { out.push("  ${l.paint(DIM, wrap("Only if needed: ${some(late, 8)}", l.width - 1, 2))}\n") }
-    if missing.len() > 0 { out.push("  ${l.paint(RED, wrap("Missing here: ${std.text.join(missing, ", ")}", l.width - 1, 2))}\n") }
-    if p.also_missing.len() > 0 { out.push("  ${l.paint(RED, wrap("Missing here, for its libraries: ${std.text.join(p.also_missing, ", ")}", l.width - 1, 2))}\n") }
+    if missing.len() > 0 { out.push("  ${l.paint(AMBER, wrap("Missing here: ${std.text.join(missing, ", ")}", l.width - 1, 2))}\n") }
+    if p.also_missing.len() > 0 { out.push("  ${l.paint(AMBER, wrap("Missing here, for its libraries: ${std.text.join(p.also_missing, ", ")}", l.width - 1, 2))}\n") }
     out
 }
 
@@ -303,7 +348,7 @@ fn cuts(p: inside.Program, l: Look) -> str {
     if sum == 0 { return "\n${l.paint(BOLD, "Could go")}  ${l.paint(DIM, "nothing that can be told from outside")}\n" }
     let out = heading(l, "Could go", "${bytes(sum)} of ${bytes(p.size)}, ${percent(sum, p.size)}")
     for c in shown {
-        out.push("  ${l.paint(GREEN, right(bytes(c.saves), 8))}${right(percent(c.saves, p.size), 5)}  ${left(c.what, 18)}${l.paint(DIM, "${left(c.why, 31)}${whole(c.how.split(" "), l.width.saturating_sub(66), " ")}")}\n")
+        out.push("  ${l.paint(RED, right(bytes(c.saves), 8))}${right(percent(c.saves, p.size), 5)}  ${left(c.what, 18)}${l.paint(DIM, "${left(c.why, 31)}${whole(c.how.split(" "), l.width.saturating_sub(66), " ")}")}\n")
     }
     out
 }

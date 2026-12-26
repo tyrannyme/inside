@@ -8,19 +8,23 @@ namespace inside.json
 @derive(std.Json) struct LibraryOut { name: str, optional: bool, found: Option<bool> }
 @derive(std.Json) struct CutOut { what: str, why: str, how: str, saves: u64 }
 
+@derive(std.Json) struct TraceOut { kind: str, name: str, version: str, times: u64 }
+
 @derive(std.Json) struct ProgramOut {
     path: str, size: u64, format: str, system: str, machine: str, what: str, stripped: bool, memory: u64
     kinds: Vec<KindOut>, parts: Vec<PartOut>, function_count: u64, functions: Vec<NamedOut>, data: Vec<NamedOut>, code_from: Vec<OwnerOut>
-    libraries: Vec<LibraryOut>, also_missing: Vec<str>, loaded: u64, could_go: Vec<CutOut>, remarks: Vec<str>
+    libraries: Vec<LibraryOut>, also_missing: Vec<str>, loaded: u64, could_go: Vec<CutOut>, named_inside: Vec<TraceOut>, remarks: Vec<str>
 }
 
 @derive(std.Json) struct ChangeOut { name: str, before: Option<u64>, after: Option<u64>, change: i64 }
+
+@derive(std.Json) struct UpdateOut { name: str, before: str, after: str }
 
 @derive(std.Json) struct SideOut { path: str, size: u64, kinds: Vec<KindOut> }
 
 @derive(std.Json) struct TwoOut {
     before: SideOut, after: SideOut, change: i64, functions_compared: bool
-    functions: Vec<ChangeOut>, data: Vec<ChangeOut>, code_from: Vec<ChangeOut>, parts: Vec<ChangeOut>, loads_more: Vec<str>, loads_less: Vec<str>
+    functions: Vec<ChangeOut>, data: Vec<ChangeOut>, code_from: Vec<ChangeOut>, parts: Vec<ChangeOut>, made_of: Vec<UpdateOut>, loads_more: Vec<str>, loads_less: Vec<str>
 }
 
 /// How many functions go in without `--all`.
@@ -52,6 +56,7 @@ pub fn one(path: str, d: [u8], p: inside.Program, all: bool) -> str {
         libraries: [LibraryOut { name: l.name.clone(), optional: l.optional, found: found(l.presence) } for l in p.libraries]
         also_missing: p.also_missing.clone(), loaded: p.loaded
         could_go: [CutOut { what: c.what.clone(), why: c.why.clone(), how: c.how.clone(), saves: c.saves } for c in p.cuts]
+        named_inside: [TraceOut { kind: inside.traces.word(t.what), name: t.name.clone(), version: t.version.clone(), times: t.times } for t in p.traces]
         remarks: p.remarks.clone()
     }
     "${std.json.encode(out)}\n"
@@ -68,6 +73,7 @@ pub fn two(from: str, p: inside.Program, to: str, q: inside.Program, c: inside.c
         before: SideOut { path: from.clone(), size: p.size, kinds: kinds_of(p) }, after: SideOut { path: to.clone(), size: q.size, kinds: kinds_of(q) }
         change: q.size.to_i64() - p.size.to_i64(), functions_compared: c.blind == ""
         functions: changes(c.things, true, all), data: changes(c.things, false, all), code_from: changes(c.owners, true, true), parts: changes(c.parts, true, true)
+        made_of: [UpdateOut { name: u.name.clone(), before: u.before.clone(), after: u.after.clone() } for u in c.made_of]
         loads_more: c.loads_more.clone(), loads_less: c.loads_less.clone()
     }
     "${std.json.encode(out)}\n"

@@ -1,0 +1,235 @@
+/// Reads what a program gives away about itself, stripped or not: the libraries built into it, the tools that made it,
+/// and the folders it was made in. Only what's written in the file, word for word.
+namespace inside.traces
+
+@derive(Copy, Eq) pub enum What { Library, Crate, Module, Tool, Home }
+
+/// Something the file names, with its version if that's there, and how often it's named.
+pub struct Trace { what: What, name: str, version: str = "", times: u64 = 1 }
+
+@derive(Copy) struct Range { from: u64, to: u64 }
+
+const CHUNK: u64 = 4194304
+
+/// Finds everything, most named first.
+pub fn find(d: [u8], p: inside.Program) -> Vec<Trace> needs { std.tasks.Tasks } {
+    let ranges: Vec<Range> = []
+    let sum: u64 = 0
+    let all: Vec<Trace> = []
+    for x in p.parts {
+        if x.name == ".go.buildinfo" || x.name == "__go_buildinfo" { from_go(d, x.at, x.at + x.len, mut all) }
+        if x.name == ".comment" { from_tools(d, x.at, x.at + x.len, mut all) }
+        let text = x.kind == .Data || x.kind == .Unknown || (x.kind == .Debug && x.name.contains("str")) || x.name == ".dynstr" || x.name == "string table"
+        if !text { continue }
+        sum += x.len
+        let from = x.at
+        while from < x.at + x.len {
+            let to = std.num.min(from + CHUNK, x.at + x.len)
+            ranges.push(Range { from, to })
+            from = to
+        }
+    }
+    let found: Vec<Vec<Trace>> = if sum > CHUNK { std.tasks.par_map_dynamic(ranges, 1) { r => find_in(d, r) } } else { ranges.map() { r => find_in(d, r) } }
+    for f in found { for t in f { all.push(t.clone()) } }
+    let out = together(all)
+    // A library that's loaded can have its version checked by the program, without being built in.
+    let kept: Vec<Trace> = []
+    for t in move out { if t.what != .Library || !loads(p, t.name) { kept.push(t) } }
+    kept.sort_by() { a, b => if a.times == b.times { a.name.cmp(b.name) } else { b.times.cmp(a.times) } }
+    kept
+}
+
+fn together(all: Vec<Trace>) -> Vec<Trace> {
+    let places: Map<str, u64> = Map.new()
+    let out: Vec<Trace> = []
+    for t in all {
+        let key = "${word(t.what)} ${t.name} ${t.version}"
+        if places.lookup(key) is .Some(i) { out[i].times += t.times } else { places.insert(key, out.len()); out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn word(w: What) -> str { match w { .Library => "library", .Crate => "crate", .Module => "module", .Tool => "tool", .Home => "home" } }
+
+fn loads(p: inside.Program, name: str) -> bool {
+    let stem = match name { "OpenSSL" => "libcrypto", "BoringSSL" => "libssl", "zlib" => "libz.", "curl" => "libcurl", "ICU" => "libicu", "SQLite" => "libsqlite", "bzip2" => "libbz2", "libjpeg-turbo" => "libjpeg", "Expat" => "libexpat", _ => name.clone() }
+    for l in p.libraries { if l.name.contains(std.text.ascii_lower_str(stem)) { return true } }
+    false
+}
+
+@inline fn pair(a: simd<u8, 32>, b: simd<u8, 32>, x: u8, y: u8) -> simd<bool, 32> { (a == std.simd.u8x32.splat(x)) & (b == std.simd.u8x32.splat(y)) }
+
+/// Looks at 32 places at a time for the first two letters of everything it knows.
+fn find_in(d: [u8], r: Range) -> Vec<Trace> {
+    let out: Vec<Trace> = []
+    let crates: Map<u64, u64> = Map.new()
+    let at = r.from
+    let to = std.num.min(r.to, d.len().saturating_sub(33))
+    while at < to {
+        let a = std.simd.u8x32.load_slice(d, at)
+        let b = std.simd.u8x32.load_slice(d, at + 1)
+        let hits = pair(a, b, '/', 'h') | pair(a, b, '/', 'U') | pair(a, b, 92u8, 'U') | pair(a, b, 'y', '/') | pair(a, b, 'f', 'l') | pair(a, b, 'p', 'n') | pair(a, b, 'j', 'p')
+            | pair(a, b, 'n', 'S') | pair(a, b, 'g', 'S') | pair(a, b, 'L', 'a') | pair(a, b, 'o', 'p') | pair(a, b, 'W', 'e') | pair(a, b, 'A', 'O') | pair(a, b, 'L', 'u')
+            | pair(a, b, 'c', 'u') | pair(a, b, 'i', 'c') | pair(a, b, 'x', 'p') | pair(a, b, 'M', 'b') | pair(a, b, '2', '0') | pair(a, b, '-', 'J') | pair(a, b, 'X', 'i')
+            | pair(a, b, 'F', 'L') | pair(a, b, 'x', '2') | pair(a, b, '<', 'j') | pair(a, b, 'm', 'i')
+        let bits = std.simd.boolx32.bitmask(hits)
+        while bits != 0 {
+            let i = at + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            if i >= to { break }
+            if known(d, i, mut crates, mut out) is .Some(t) { out.push(t) }
+        }
+        at += 32
+    }
+    out
+}
+
+/// Whether the text at `at`, which starts with two letters that were already checked, goes on with `rest`.
+@inline fn goes_on(d: [u8], at: u64, rest: [u8]) -> bool { inside.fits(d, at + 2, rest.len()) && d[at + 2..at + 2 + rest.len()] == rest }
+
+fn is_digit(b: u64) -> bool { b >= '0' && b <= '9' }
+
+/// Digits with dots between them.
+fn version(d: [u8], at: u64) -> str {
+    let end = at
+    while is_digit(inside.u8_at(d, end)) || (inside.u8_at(d, end) == '.' && is_digit(inside.u8_at(d, end + 1))) { end += 1 }
+    if end == at || end - at > 24 { "" } else { std.text.from_utf8_lossy(d[at..end]) }
+}
+
+fn library(name: str, version: str) -> Option<Trace> {
+    if version.starts_with("000") { return .Some(Trace { what: .Library, name: name.clone() }) } // built without a number
+    if version == "" { .None } else { .Some(Trace { what: .Library, name: name.clone(), version: version.clone() }) }
+}
+
+/// What starts at `at`. The first two letters of each text are left out here, so inside doesn't find itself.
+fn known(d: [u8], at: u64, mut crates: Map<u64, u64>, mut out: Vec<Trace>) -> Option<Trace> {
+    match d[at] {
+        '/' => if goes_on(d, at, b"ome/") { home(d, at, 6) } else if goes_on(d, at, b"sers/") { home(d, at, 7) } else { .None },
+        92u8 => if goes_on(d, at, b"sers\\") { home(d, at, 7) } else { .None },
+        'y' => { if goes_on(d, at, b"src/") && at >= 7 && d[at - 7..at] == b"registr" { crate_at(d, at + 6, mut crates, mut out) }; .None },
+        'f' => if goes_on(d, at, b"ate ") { let v = version(d, at + 6); if inside.fits(d, at, 20) && std.bytes.find(d, at, at + 20, b"Copy") < at + 20 { library("zlib", v) } else { .None } } else { .None },
+        'p' => if goes_on(d, at, b"g version ") { library("libpng", version(d, at + 12)) } else { .None },
+        'j' => if goes_on(d, at, b"eg-turbo version ") { library("libjpeg-turbo", version(d, at + 19)) } else { .None },
+        'n' => if goes_on(d, at, b"SL ") { open_ssl(d, at + 5) } else { .None },
+        'g' => if goes_on(d, at, b"SL)") { .Some(Trace { what: .Library, name: "BoringSSL" }) } else { .None },
+        'L' => if goes_on(d, at, b"vc") { library("libavcodec", version(d, at + 4)) } else if goes_on(d, at, b"aJIT ") { library("LuaJIT", version(d, at + 7)) }
+            else if goes_on(d, at, b"a 5.") { library("Lua", version(d, at + 4)) } else { .None },
+        'o' => if at >= 3 && goes_on(d, at, b"us ") && d[at - 3..at] == b"lib" { library("Opus", version(d, at + 5)) } else { .None },
+        'W' => if goes_on(d, at, b"bM Project VP") && is_digit(inside.u8_at(d, at + 15)) { library("libvpx", version(d, at + 26)) } else { .None },
+        'A' => if goes_on(d, at, b"Media Project AV1 ") { library("libaom", version(d, at + 29)) } else { .None },
+        'c' => if at >= 3 && goes_on(d, at, b"rl/") && d[at - 3..at] == b"lib" { library("curl", version(d, at + 5)) } else { .None },
+        'i' => if goes_on(d, at, b"udt") { library("ICU", version(d, at + 5)) } else { .None },
+        'x' => if goes_on(d, at, b"at_") { library("Expat", version(d, at + 5)) } else if goes_on(d, at, b"64 - core ") { library("x264", version(d, at + 12)) } else { .None },
+        'M' => if goes_on(d, at, b"ed TLS ") { library("Mbed TLS", version(d, at + 9)) } else { .None },
+        '2' => sqlite(d, at),
+        '-' => if at >= 9 && goes_on(d, at, b"ul-2019") && d[at - 9..at] == b"1.0.8, 13" { library("bzip2", "1.0.8") } else { .None },
+        'X' => if goes_on(d, at, b"ph.Org libVorbis I ") { library("Vorbis", version(d, at + 21)) } else { .None },
+        'F' => if at >= 3 && goes_on(d, at, b"AC ") && d[at - 3..at] == b"lib" { library("FLAC", version(d, at + 5)) } else { .None },
+        '<' => if goes_on(d, at, b"emalloc>: ") { .Some(Trace { what: .Library, name: "jemalloc" }) } else { .None },
+        'm' => if goes_on(d, at, b"malloc: ") { .Some(Trace { what: .Library, name: "mimalloc" }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `3.2.1 30 Jan 2024`. Without the date it's only someone talking about it.
+fn open_ssl(d: [u8], at: u64) -> Option<Trace> {
+    let v = version(d, at)
+    let from = at + v.len()
+    if v == "" || !inside.fits(d, from, 24) { return .None }
+    let year = std.bytes.find(d, from, from + 20, b" 20")
+    if year < from + 20 && is_digit(inside.u8_at(d, year + 3)) && is_digit(inside.u8_at(d, year + 4)) { library("OpenSSL", v) } else { .None }
+}
+
+/// SQLite signs with the moment its source was finished, and a long number for it.
+fn sqlite(d: [u8], at: u64) -> Option<Trace> {
+    if !inside.fits(d, at, 60) || d[at + 4] != '-' || d[at + 7] != '-' || d[at + 10] != ' ' || d[at + 13] != ':' || d[at + 16] != ':' || d[at + 19] != ' ' { return .None }
+    for i in at + 20..at + 60 { if !is_digit(d[i].to_u64()) && (d[i] < 'a' || d[i] > 'f') { return .None } }
+    library("SQLite", std.text.from_utf8_lossy(d[at..at + 10]))
+}
+
+/// Someone's own folder. In a web address the same words mean something else.
+fn home(d: [u8], at: u64, skip: u64) -> Option<Trace> {
+    if at > 0 && (d[at - 1] == '.' || d[at - 1] == '/' || d[at - 1] == '}') { return .None }
+    let start = at
+    while start > 0 && at - start < 64 && d[start - 1] > 32 && d[start - 1] < 127 && d[start - 1] != '/' { start -= 1 }
+    if start >= 3 && d[start - 3..start] == b"://" { return .None }
+    let from = at + skip
+    let end = from
+    while end < d.len() && end - from < 33 && (is_digit(d[end].to_u64()) || (d[end] | 32u8) >= 'a' && (d[end] | 32u8) <= 'z' || d[end] == '_' || d[end] == '-' || d[end] == '.') { end += 1 }
+    if end == from || end - from == 33 || end >= d.len() || d[end] != d[at] { return .None }
+    let name = std.text.from_utf8_lossy(d[at..end])
+    if name.contains("..") || name.ends_with("/.") { return .None }
+    .Some(Trace { what: .Home, name })
+}
+
+/// `index.crates.io-1949cf8c6b5b557f/serde-1.0.219/`: a Rust library, in the place Rust keeps it while building.
+fn crate_at(d: [u8], at: u64, mut seen: Map<u64, u64>, mut out: Vec<Trace>) {
+    let limit = std.num.min(at + 200, d.len())
+    let from = std.bytes.find_any2(d[at..limit], '/', 92u8) ?? { return }
+    from += at + 1
+    let len = std.bytes.find_any2(d[from..limit], '/', 92u8) ?? { return }
+    let key = inside.summary.hash(d[from..from + len])
+    if seen.lookup(key) is .Some(i) { out[i].times += 1; return }
+    // The version starts after the first `-` that a digit follows.
+    for i in from..from + len {
+        if d[i] != '-' || !is_digit(inside.u8_at(d, i + 1)) || std.bytes.find_byte(d, i, from + len, '.') == from + len { continue }
+        seen.insert(key, out.len())
+        out.push(Trace { what: .Crate, name: std.text.from_utf8_lossy(d[from..i]), version: std.text.from_utf8_lossy(d[i + 1..from + len]) })
+        return
+    }
+}
+
+/// Go writes down its version, and every module with the version it used.
+fn from_go(d: [u8], at: u64, end: u64, mut out: Vec<Trace>) {
+    if !inside.fits(d, at, 34) || d[at + 1..at + 14] != b" Go buildinf:" || d[at + 15] & 2 == 0 { return }
+    let i = at + 32
+    let len = inside.uleb(d, mut i)
+    if !inside.fits(d, i, len) || len > 200 { return }
+    let made = std.text.from_utf8_lossy(d[i..i + len])
+    out.push(Trace { what: .Tool, name: "Go", version: made.replace("go", "") })
+    i += len
+    len = inside.uleb(d, mut i)
+    if !inside.fits(d, i, len) || i + len > end || len < 33 { return }
+    for line in std.text.from_utf8_lossy(d[i + 16..i + len - 16]).split("\n") {
+        let f = line.split("\t")
+        if f.len() >= 3 && f[0] == "dep" { out.push(Trace { what: .Module, name: f[1].clone(), version: f[2].clone() }) }
+    }
+}
+
+/// Compilers and linkers sign the files they make.
+fn from_tools(d: [u8], at: u64, end: u64, mut out: Vec<Trace>) {
+    let from = at
+    let to = std.num.min(end, d.len())
+    while from < to {
+        let stop = inside.text_end(d, from, to)
+        if stop > from {
+            let line = std.text.from_utf8_lossy(d[from..stop])
+            for (sign, name) in [("GCC: (", "GCC"), ("clang version ", "Clang"), ("rustc version ", "Rust"), ("Linker: LLD ", "LLD"), ("mold ", "mold")] {
+                let place = line.find(sign) ?? { continue }
+                // GCC puts who built it in brackets first.
+                let after = if name == "GCC" { line.find_from(") ", place) ?? { continue } } else { place + sign.len() - 2 }
+                let v = version(line, after + 2)
+                if v != "" { out.push(Trace { what: .Tool, name: name.clone(), version: v }) }
+                break
+            }
+        }
+        from = stop + 1
+    }
+}
+
+// ---- what to say about them ----
+
+/// The traces of one kind.
+pub fn of(all: Vec<Trace>, what: What) -> Vec<Trace> { [t.clone() for t in all if t.what == what] }
+
+/// How many names are there with more than one version.
+pub fn doubled(all: Vec<Trace>) -> u64 {
+    let seen: Map<str, u64> = Map.new()
+    let n: u64 = 0
+    for t in all {
+        let before = seen.get(t.name) ?? 0
+        if before == 1 { n += 1 }
+        seen.insert(t.name.clone(), before + 1)
+    }
+    n
+}

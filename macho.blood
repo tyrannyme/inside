@@ -48,8 +48,8 @@ pub fn read_universal(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         let s = slices[i]
         kinds.push("${processor(s.cpu)} ${inside.screen.bytes(s.len)}")
         if i != main { others += s.len }
-        let own = if i == main { p.parts.clone() } else { read(d[s.at..s.at + s.len])?.parts }
-        for x in own { parts.push(inside.Part { at: x.at + s.at, len: x.len, kind: x.kind, name: x.name.clone() }) }
+        let other = if i == main { [] } else { read(d[s.at..s.at + s.len])?.parts }
+        for x in if i == main { p.parts.view_of() } else { other.view_of() } { parts.push(inside.Part { at: x.at + s.at, len: x.len, kind: x.kind, name: x.name.clone() }) }
     }
     p.parts = inside.cover(move parts, d)
     let last: u64 = 8 + count * each
@@ -57,7 +57,7 @@ pub fn read_universal(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     for x in mut p.parts { if x.kind == .Unknown && x.at >= last { x.kind = .Added } }
     if slices.len() > 1 {
         p.remarks.push("It holds the same program for ${slices.len()} processors: ${std.text.join(kinds, ", ")}. Functions and libraries are those for ${processor(m.cpu)}.")
-        p.cuts.push(inside.Cut { what: "Other processors", why: "if you only need ${processor(m.cpu)}", how: "lipo -thin ${if m.cpu == 0x0100000c { "arm64" } else if m.cpu == 0x01000007 { "x86_64" } else { "" }}", saves: others })
+        p.cuts.push(inside.Cut { what: "Other processors", why: "if you only need ${processor(m.cpu)}", how: "lipo -thin ${if m.cpu == 0x0100000c { "arm64" } else if m.cpu == 0x01000007 { "x86_64" } else { "" }}", saves: others, of: .None })
     }
     p.machine = "${slices.len()} processors"
     p
@@ -166,8 +166,8 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
 
     if beyond { p.remarks.push("It's cut short or damaged: parts it lists are outside the file.") }
     if type != 1 {
-        if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -S", saves: debug }) }
-        if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip -x", saves: names }) }
+        if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -S", saves: debug, of: .Some(.Debug) }) }
+        if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip -x", saves: names, of: .Some(.Names) }) }
         if signed { p.remarks.push("It's signed: any change to the file breaks its signature.") }
     }
     p

@@ -221,10 +221,10 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
 
     // An object file still needs its names to be linked.
     if h.type == PROGRAM || h.type == SHARED {
-        if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug }) }
-        if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names }) }
-        if notes > 0 { p.cuts.push(inside.Cut { what: "Build notes", why: "left by the build tools", how: "objcopy -R ${std.text.join(note_names, " -R ")}", saves: notes }) }
-        if packed > 0 { p.cuts.push(inside.Cut { what: "Compressed names", why: "only for debugging", how: "objcopy -R .gnu_debugdata", saves: packed }) }
+        if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug, of: .Some(.Debug) }) }
+        if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names, of: .Some(.Names) }) }
+        if notes > 0 { p.cuts.push(inside.Cut { what: "Build notes", why: "left by the build tools", how: "objcopy -R ${std.text.join(note_names, " -R ")}", saves: notes, of: .Some(.Notes) }) }
+        if packed > 0 { p.cuts.push(inside.Cut { what: "Compressed names", why: "only for debugging", how: "objcopy -R .gnu_debugdata", saves: packed, of: .Some(.Debug) }) }
     }
     p
 }

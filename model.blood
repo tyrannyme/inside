@@ -26,7 +26,9 @@ pub enum Presence { Here, Missing, Unchecked }
 pub struct Library { name: str, optional: bool = false, presence: Presence = .Unchecked }
 
 /// Something it would run without, and how to take it out.
-pub struct Cut { what: str, why: str, how: str, saves: u64 }
+///
+/// `of` is what kind of part it's in, or `.None` for a part that's of every kind.
+pub struct Cut { what: str, why: str, how: str, saves: u64, of: Option<Kind> }
 
 pub struct Program {
     size: u64
@@ -53,6 +55,8 @@ pub struct Program {
     /// The stretch that functions, libraries and cuts are about: all of it, or one processor's part of a universal file.
     from: u64 = 0
     to: u64 = std.u64.MAX
+    /// What the file gives away about how it was made.
+    traces: Vec<inside.traces.Trace> = []
     /// What the person should know, a sentence each.
     remarks: Vec<str> = []
 }

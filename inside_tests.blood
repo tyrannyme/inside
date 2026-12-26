@@ -137,12 +137,76 @@ test "two builds are compared" {
     }
 }
 
+/// A line without its colours.
+fn plain(line: str) -> str {
+    let parts = line.split("\u{1b}[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let after = (parts[i].find("m") ?? 0) + 1
+        out.push(parts[i][after..parts[i].len()])
+    }
+    out
+}
+
+test "the map is whole, with red for what could go" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for f in FIXTURES {
+            let d = bytes_of(f)?
+            let p = look(f, d)?
+            for width in [60u64, 80, 100] {
+                let map = inside.map.draw(d, p, inside.screen.Look { width, color: true, rich: true })
+                let lines = [l.clone() for l in map.lines()]
+                assert lines.len() == 13
+                for line in lines { assert inside.screen.columns(plain(line)) == width - 1 }
+                assert map.contains("178;42;38") == (p.cuts.len() > 0)
+            }
+        }
+    }
+}
+
+test "what a file names is found, in any place" {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let cases = [
+        ("OpenSSL 3.2.1 30 Jan 2024", "OpenSSL 3.2.1"), ("OpenSSL 3 is needed for this to work", ""),
+        (" deflate 1.3.1 Copyright 1995-2024 ", "zlib 1.3.1"), ("libcurl/8.6.0", "curl 8.6.0"),
+        ("2024-01-30 16:01:20 $hash", "SQLite 2024-01-30"), ("2024-01-30 16:01:20 not a number", ""),
+        ("/home/someone/project/main.c", "/home/someone"), ("https://example.com/home/page/", ""), ("C:\\Users\\someone\\a.c", "\\Users\\someone"),
+        ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-json-1.0.219/src/lib.rs", "serde-json 1.0.219"),
+        ("<jemalloc>: Error", "jemalloc"), ("nothing to see", ""),
+    ]
+    for (text, want) in cases {
+        // Over the edges between the 32 places that are read together.
+        for before in 0u64..40 {
+            let d: Vec<u8> = Vec.filled(before, 0u8)
+            for b in std.bytes.of_str(text) { d.push(b) }
+            for _ in 0..80 { d.push(0u8) }
+            let found = inside.traces.find_in(d, inside.traces.Range { from: 0, to: d.len() })
+            if want == "" { assert found.len() == 0 }
+            else { assert found.len() == 1 && (if found[0].version == "" { found[0].name.clone() } else { "${found[0].name} ${found[0].version}" }) == want }
+        }
+    }
+}
+
+fn zlib(version: str) -> inside.traces.Trace { inside.traces.Trace { what: .Library, name: "zlib", version: version.clone() } }
+
+test "libraries inside are compared by version" {
+    let u = inside.compare.made_of([zlib("1.2.13")], [zlib("1.3.1")])
+    assert u.len() == 1 && u[0].before == "1.2.13" && u[0].after == "1.3.1"
+    assert inside.compare.made_of([zlib("1.3.1")], [zlib("1.3.1")]).len() == 0
+    assert inside.compare.made_of([], [zlib("1.3.1")])[0].before == ""
+}
+
 test "the screen fits 80 columns" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         for f in FIXTURES {
             let d = bytes_of(f)?
             let p = look(f, d)?
             for line in inside.screen.show(f, d, p, inside.screen.Look {}, false).lines() { assert inside.screen.columns(line) < 80 }
+            // With colours it also draws the map.
+            for rich in [false, true] {
+                let look = inside.screen.Look { color: true, rich }
+                for line in inside.screen.show(f, d, p, look, false).lines() { assert inside.screen.columns(plain(line)) < 80 }
+            }
             let c = inside.compare.between(d, p, d, p)
             for line in inside.compare.show(f, p, f, p, c, inside.screen.Look {}, false).lines() { assert inside.screen.columns(line) < 80 }
         }
@@ -198,7 +262,7 @@ test "a file with wrong numbers in it is still added up, or refused" (seed: u64)
                 try {
                     let p = look(f, d)?
                     assert gap(p, d.len()) is .None
-                    let _ = inside.screen.show(f, d, p, inside.screen.Look {}, true)
+                    let _ = inside.screen.show(f, d, p, inside.screen.Look { color: round % 2 == 0 }, true)
                     let _ = inside.compare.between(d, p, d, p)
                 } catch { inside.NotAProgram { why } => { assert why != "" } }
             }

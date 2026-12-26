@@ -22,6 +22,7 @@ pub fn read(path: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.En
         if (p.cuts.any() { c => c.how.starts_with("strip") }) { p.remarks.push("strip can cut off what was added to the end, and break it.") }
     }
     p.cuts.sort_by() { a, b => b.saves.cmp(a.saves) }
+    p.traces = inside.traces.find(d, p)
     inside.libraries.check(path, d, mut p)
     p
 }
@@ -46,7 +47,7 @@ fn empty_space(mut p: inside.Program) {
     let needed: u64 = match p.format { "PE" => 511, "Mach-O" => 16383, _ => 63 }
     let sum: u64 = 0
     for x in p.parts { if x.kind == .Padding && x.at >= p.from && x.at < p.to { sum += x.len.saturating_sub(needed) } }
-    if sum >= 1024 { p.cuts.push(inside.Cut { what: "Empty space", why: "unused, between parts", how: "rebuild", saves: sum }) }
+    if sum >= 1024 { p.cuts.push(inside.Cut { what: "Empty space", why: "unused, between parts", how: "rebuild", saves: sum, of: .Some(.Padding) }) }
 }
 
 /// The biggest functions, or the biggest named pieces of data, biggest first.
@@ -111,7 +112,54 @@ pub fn owners(d: [u8], p: inside.Program) -> Vec<Owner> {
         out.push(Owner { name: if start { "$name…" } else if len == 2 && name.starts_with("S") { "std" } else { name }, size, count })
     }
     out.sort_by() { a, b => b.size.cmp(a.size) }
+    let sum = rest
+    for o in out { sum += o.size }
+    // When nearly everything is from one place, that says little, and its own parts say more.
+    if out.len() > 0 && out[0].size * 2 > sum && out[0].count >= 20 && out[0].count <= 20000 && !out[0].name.ends_with("…") {
+        let whole = out[0].name.clone()
+        let parts = parts_of(d, p, whole)
+        if parts.len() > 1 {
+            out[0] = parts[0].clone()
+            for i in 1..parts.len() { out.push(parts[i].clone()) }
+            out.sort_by() { a, b => b.size.cmp(a.size) }
+        }
+    }
     if rest > 0 { out.push(Owner { name: "", size: rest, count: rest_count }) }
+    out
+}
+
+/// Whether enough of the code has a name to say where it's from.
+pub fn tells(p: inside.Program) -> bool {
+    let named: u64 = 0
+    for s in p.symbols { if s.code && s.name_len > 0 { named += s.size } }
+    named > 0 && named >= p.total_here(.Code) / 2
+}
+
+/// Splits what's from `whole` by the next word in its names: `std.rt.prof_…`, `std.rt.guard_…`.
+fn parts_of(d: [u8], p: inside.Program, whole: str) -> Vec<Owner> {
+    let places: Map<str, u64> = Map.new()
+    let all: Vec<Owner> = []
+    for s in p.symbols {
+        if !s.code || s.name_len == 0 { continue }
+        let part = raw(d, s)
+        let (from, to) = inside.names.owner(part)
+        if to <= from || std.text.from_utf8_lossy(part[from..to]) != whole { continue }
+        let name = name_of(d, s)
+        let at = whole.len()
+        let n: [u8] = name
+        while at < n.len() && (n[at] == ':' || n[at] == '.') { at += 1 }
+        let end = at
+        while end < n.len() && n[end] != ':' && n[end] != '.' && n[end] != '<' && n[end] != '(' && n[end] != '_' { end += 1 }
+        let key = if !name.starts_with(whole) || end == at { whole.clone() } else if inside.u8_at(n, end) == '_' { "${std.text.from_utf8_lossy(n[0..end])}_…" } else { std.text.from_utf8_lossy(n[0..end]) }
+        if places.lookup(key) is .Some(i) { all[i].size += s.size; all[i].count += 1 }
+        else { places.insert(key.clone(), all.len()); all.push(Owner { name: key, size: s.size, count: 1 }) }
+    }
+    // A few functions don't make a part.
+    let out: Vec<Owner> = [o.clone() for o in all if o.count >= 3 && o.name != whole]
+    let others = Owner { name: "$whole, the others", size: 0, count: 0 }
+    for o in all { if o.count < 3 || o.name == whole { others.size += o.size; others.count += o.count } }
+    if others.count > 0 { out.push(others) }
+    out.sort_by() { a, b => b.size.cmp(a.size) }
     out
 }
 

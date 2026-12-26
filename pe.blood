@@ -44,7 +44,6 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     let last = std.num.max(headers, table + count * 40)
     let beyond = !inside.fits(d, table, count * 40)
     let debug: u64 = 0
-    let slack: u64 = 0
     let texts = old_names + old_count * 18
     for i in 0..count {
         let at = table + i * 40
@@ -93,7 +92,7 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         if i >= tables { continue }
         let at = place(d, secs, inside.u32_at(d, table_at + i * 8, false))
         let len = inside.within(d, at, inside.u32_at(d, table_at + i * 8 + 4, false))
-        inside.carve(mut all, at, len, .Data, kind, label.clone())
+        inside.carve(mut all, at, len, .Data, kind, label)
     }
     p.parts = all
 
@@ -112,8 +111,8 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     if tables > 14 && inside.u32_at(d, table_at + 14 * 8 + 4, false) > 0 { p.remarks.push("It's written for .NET: its code is in the data here, and runs in .NET.") }
     if tables > 6 { separate_debug(d, secs, inside.u32_at(d, table_at + 48, false), inside.u32_at(d, table_at + 52, false), mut p) }
     if signed > 0 { p.remarks.push("It's signed: any change to the file breaks its signature.") }
-    if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug }) }
-    if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names }) }
+    if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug, of: .Some(.Debug) }) }
+    if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names, of: .Some(.Names) }) }
     p
 }
 
