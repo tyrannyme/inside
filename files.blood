@@ -1,0 +1,189 @@
+/// Recognises files inside other files. Only kinds that say themselves how long they are, so nothing is guessed.
+namespace inside.files
+
+/// Whether a file that `known` may know starts here.
+pub fn starts(d: [u8], at: u64) -> bool {
+    let w = inside.u32_at(d, at, true)
+    w == 0x89504e47 || w >> 8 == 0xffd8ff || w == 0x47494638 || w == 0x52494646 || w == 0x774f4646 || w == 0x774f4632 || w == 0x4f54544f || w == 0x00010000
+        || w == 0x0061736d || w == 0x53514c69 || w == 0x28b52ffd || w == 0x4f676753 || w == 0x504b0304 || w == 0x7f454c46
+}
+
+/// How long the file that starts here is, and what it is. The length is 0 if it isn't one after all.
+pub fn known(d: [u8], at: u64) -> (u64, str) {
+    match inside.u32_at(d, at, true) {
+        0x89504e47 => (png(d, at), "PNG picture"),
+        0x47494638 => (gif(d, at), "GIF picture"),
+        0x52494646 => riff(d, at),
+        0x774f4646 => (woff(d, at), "font"),
+        0x774f4632 => (woff(d, at), "font"),
+        0x4f54544f => (font(d, at), "font"),
+        0x00010000 => (font(d, at), "font"),
+        0x0061736d => (wasm(d, at), "WebAssembly program"),
+        0x53514c69 => (sqlite(d, at), "SQLite database"),
+        0x28b52ffd => (zstd(d, at), "Zstandard archive"),
+        0x4f676753 => (ogg(d, at), "Ogg sound"),
+        0x504b0304 => (zip(d, at), "ZIP archive"),
+        0x7f454c46 => (elf(d, at), "Linux program"),
+        _ => (jpeg(d, at), "JPEG picture"),
+    }
+}
+
+/// What was added to the end of a program, if it's one of the kinds that people do that with.
+pub fn added(d: [u8], at: u64) -> str {
+    let end = d.len()
+    let tail = std.num.max(at, end.saturating_sub(65558))
+    if inside.u32_at(d, at, true) == 0x68737173 { return "a SquashFS disk, as in an AppImage" }
+    if inside.fits(d, at, 8) && inside.u32_at(d, at, true) == 0x377abcaf { return "a 7-Zip archive" }
+    if end - at >= 64 && std.bytes.find(d, end - 64, end, b"---- Bun! ----") < end { return "a JavaScript program for Bun" }
+    if end - at >= 8192 && std.bytes.find(d, end - 8192, end, b"MEI\x0c\x0b\x0a\x0b\x0e") < end { return "a Python program from PyInstaller" }
+    if std.bytes.find(d, tail, end, b"PK\x05\x06") < end { return "a ZIP archive" }
+    ""
+}
+
+fn png(d: [u8], start: u64) -> u64 {
+    if inside.u32_at(d, start + 4, true) != 0x0d0a1a0a { return 0 }
+    let at = start + 8
+    while inside.fits(d, at, 12) {
+        let len = inside.u32_at(d, at, true)
+        for i in at + 4..at + 8 { if (d[i] | 32u8) < 'a' || (d[i] | 32u8) > 'z' { return 0 } }
+        let type = inside.u32_at(d, at + 4, true)
+        at += 12 + len
+        if type == 0x49454e44 { return at - start }
+    }
+    0
+}
+
+fn jpeg(d: [u8], start: u64) -> u64 {
+    let at = start + 2
+    while inside.fits(d, at, 4) {
+        if d[at] != 0xff { return 0 }
+        let kind = d[at + 1]
+        if kind == 0xff { at += 1; continue }
+        if kind < 0xc0 || (kind >= 0xd0 && kind <= 0xd8) { return 0 }
+        if kind == 0xd9 { return at + 2 - start }
+        at += 2 + inside.u16_at(d, at + 2, true)
+        if kind != 0xda { continue }
+        // The picture itself goes on until a mark that isn't part of it.
+        loop {
+            if at + 1 >= d.len() { return 0 }
+            at = std.bytes.find_byte(d, at, d.len(), 0xffu8)
+            if at + 1 >= d.len() { return 0 }
+            if d[at + 1] != 0 && (d[at + 1] < 0xd0 || d[at + 1] > 0xd7) { break }
+            at += 2
+        }
+    }
+    0
+}
+
+fn gif(d: [u8], start: u64) -> u64 {
+    if d[std.num.min(start + 5, d.len() - 1)] != 'a' { return 0 }
+    let flags = inside.u8_at(d, start + 10)
+    let at = start + 13 + (if flags & 128 != 0 { 3u64 << ((flags & 7) + 1) } else { 0u64 })
+    while at < d.len() {
+        let kind = d[at]
+        if kind == 0x3b { return at + 1 - start }
+        if kind == 0x21 { at += 2 }
+        else if kind == 0x2c {
+            let own = inside.u8_at(d, at + 9)
+            at += 11 + (if own & 128 != 0 { 3u64 << ((own & 7) + 1) } else { 0u64 })
+        } else { return 0 }
+        while inside.u8_at(d, at) != 0 { at += 1 + inside.u8_at(d, at) }
+        at += 1
+    }
+    0
+}
+
+fn riff(d: [u8], start: u64) -> (u64, str) {
+    let len = 8 + inside.u32_at(d, start + 4, false)
+    match inside.u32_at(d, start + 8, true) {
+        0x57415645 => (len, "WAV sound"), 0x57454250 => (len, "WebP picture"), 0x41564920 => (len, "AVI video"), _ => (0, ""),
+    }
+}
+
+fn woff(d: [u8], start: u64) -> u64 {
+    let count = inside.u16_at(d, start + 12, true)
+    if count == 0 || count > 128 || inside.u16_at(d, start + 14, true) != 0 { 0 } else { inside.u32_at(d, start + 8, true) }
+}
+
+fn font(d: [u8], start: u64) -> u64 {
+    let count = inside.u16_at(d, start + 4, true)
+    if count < 4 || count > 128 { return 0 }
+    let half: u64 = 1
+    while half * 2 <= count { half *= 2 }
+    if inside.u16_at(d, start + 6, true) != half * 16 { return 0 }
+    let end = 12 + count * 16
+    for i in 0..count {
+        let at = start + 12 + i * 16
+        let from = inside.u32_at(d, at + 8, true)
+        let len = inside.u32_at(d, at + 12, true)
+        if from < 12 + count * 16 || !inside.fits(d, start + from, len) { return 0 }
+        end = std.num.max(end, from + len)
+    }
+    end
+}
+
+fn wasm(d: [u8], start: u64) -> u64 {
+    if inside.u32_at(d, start + 4, false) != 1 { return 0 }
+    let at = start + 8
+    while at < d.len() && d[at] <= 13 {
+        let next = at + 1
+        let len = inside.uleb(d, mut next)
+        if len == 0 || !inside.fits(d, next, len) { break }
+        at = next + len
+    }
+    if at == start + 8 { 0 } else { at - start }
+}
+
+fn sqlite(d: [u8], start: u64) -> u64 {
+    if !inside.fits(d, start, 100) || d[start..start + 16] != b"SQLite format 3\0" { return 0 }
+    let page = inside.u16_at(d, start + 16, true)
+    inside.u32_at(d, start + 28, true) * (if page == 1 { 65536u64 } else { page })
+}
+
+fn zstd(d: [u8], start: u64) -> u64 {
+    let flags = inside.u8_at(d, start + 4)
+    if flags & 8 != 0 { return 0 }
+    let single = flags & 32 != 0
+    let size: u64 = match flags >> 6 { 0 => if single { 1 } else { 0 }, 1 => 2, 2 => 4, _ => 8 }
+    let words: u64 = match flags & 3 { 0 => 0, 1 => 1, 2 => 2, _ => 4 }
+    let at = start + 5 + (if single { 0u64 } else { 1u64 }) + words + size
+    while inside.fits(d, at, 4) {
+        let block = inside.u32_at(d, at, false) & 0xffffff
+        let type = block >> 1 & 3
+        if type == 3 || block >> 3 > 131072 { return 0 }
+        at += 3 + (if type == 1 { 1u64 } else { block >> 3 })
+        if block & 1 != 0 { return at + (if flags & 4 != 0 { 4u64 } else { 0u64 }) - start }
+    }
+    0
+}
+
+fn ogg(d: [u8], start: u64) -> u64 {
+    let at = start
+    while inside.fits(d, at, 27) && inside.u32_at(d, at, true) == 0x4f676753 && d[at + 4] == 0 {
+        let count = d[at + 26].to_u64()
+        if !inside.fits(d, at + 27, count) { return 0 }
+        let len: u64 = 0
+        for i in 0..count { len += d[at + 27 + i].to_u64() }
+        at += 27 + count + len
+    }
+    at - start
+}
+
+fn zip(d: [u8], start: u64) -> u64 {
+    let at = start
+    while at < d.len() {
+        at = std.bytes.find(d, at, d.len(), b"PK\x05\x06")
+        if !inside.fits(d, at, 22) { return 0 }
+        // The index at the end says where it starts itself, which has to be right.
+        if start + inside.u32_at(d, at + 16, false) + inside.u32_at(d, at + 12, false) == at { return at + 22 + inside.u16_at(d, at + 20, false) - start }
+        at += 4
+    }
+    0
+}
+
+fn elf(d: [u8], start: u64) -> u64 {
+    if inside.u32_at(d, start + 4, true) & 0xffffff00 != 0x02010100 || inside.u16_at(d, start + 58, false) != 64 { return 0 }
+    let at = inside.u64_at(d, start + 40, false)
+    if at < 64 || at > d.len() { return 0 }
+    at + 64 * inside.u16_at(d, start + 60, false)
+}

@@ -1,0 +1,204 @@
+/// What changed between two builds.
+namespace inside.compare
+
+/// One named thing, and its size in both. A size of `.None` means it isn't there.
+pub struct Change { name: str, code: bool = true, before: Option<u64>, after: Option<u64> }
+
+pub struct Comparison {
+    /// Functions and named data that differ in size, or are only in one. Biggest difference first.
+    things: Vec<Change> = []
+    /// Why functions can't be compared, if they can't.
+    blind: str = ""
+    /// The technical parts of the file.
+    parts: Vec<Change> = []
+    /// Where code is from, going by names.
+    owners: Vec<Change> = []
+    loads_more: Vec<str> = []
+    loads_less: Vec<str> = []
+}
+
+pub fn Change.by(c: Change) -> i64 { (c.after ?? 0).to_i64() - (c.before ?? 0).to_i64() }
+
+pub fn between(a: [u8], p: inside.Program, b: [u8], q: inside.Program) -> Comparison {
+    let c = Comparison {}
+    let old = named(p)
+    let new = named(q)
+    if old == 0 && new == 0 { c.blind = "Neither file has the names of its functions, so those can't be compared." }
+    else if old == 0 { c.blind = "The first file has no names of functions, so those can't be compared." }
+    else if new == 0 { c.blind = "The second file has no names of functions, so those can't be compared." }
+    else {
+        c.things = things(a, p, b, q)
+        c.owners = by_name(owner_sizes(a, p), owner_sizes(b, q))
+    }
+    c.parts = by_name(part_sizes(p), part_sizes(q))
+    for l in q.libraries { if !loads(p, l.name) { c.loads_more.push(l.name.clone()) } }
+    for l in p.libraries { if !loads(q, l.name) { c.loads_less.push(l.name.clone()) } }
+    c
+}
+
+fn named(p: inside.Program) -> u64 {
+    let n: u64 = 0
+    if p.stripped { return 0 }
+    for s in p.symbols { if s.code && s.name_len > 0 { n += 1 } }
+    n
+}
+
+fn loads(p: inside.Program, name: str) -> bool {
+    for l in p.libraries { if l.name == name { return true } }
+    false
+}
+
+fn part_sizes(p: inside.Program) -> Vec<(str, u64)> {
+    [(if x.name == "" { inside.screen.label(x.kind) } else { x.name.clone() }, x.len) for x in p.parts]
+}
+
+fn owner_sizes(d: [u8], p: inside.Program) -> Vec<(str, u64)> {
+    [(if o.name == "" { "names that don't say" } else { o.name.clone() }, o.size) for o in inside.summary.owners(d, p)]
+}
+
+/// Puts two lists of sizes side by side. A name that's there more than once is added up.
+fn by_name(old: Vec<(str, u64)>, new: Vec<(str, u64)>) -> Vec<Change> {
+    let places: Map<str, u64> = Map.new()
+    let all: Vec<Change> = []
+    for (name, size) in old {
+        if places.lookup(name) is .Some(i) { all[i].before = .Some((all[i].before ?? 0) + size) }
+        else { places.insert(name.clone(), all.len()); all.push(Change { name: name.clone(), before: .Some(size), after: .None }) }
+    }
+    for (name, size) in new {
+        if places.lookup(name) is .Some(i) { all[i].after = .Some((all[i].after ?? 0) + size) }
+        else { places.insert(name.clone(), all.len()); all.push(Change { name: name.clone(), before: .None, after: .Some(size) }) }
+    }
+    changed(move all)
+}
+
+fn changed(move all: Vec<Change>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for c in move all { if c.by() != 0 { out.push(c) } }
+    out.sort_by() { a, b => size_of(b).cmp(size_of(a)) }
+    out
+}
+
+fn size_of(c: Change) -> u64 { let n = c.by(); if n < 0 { (0 - n).to_u64() } else { n.to_u64() } }
+
+@derive(Copy) struct Sum { first: u64, code: bool, old: bool, before: u64, after: u64, in_old: bool, in_new: bool }
+
+/// Names are only made readable for what changed, since a big program has hundreds of thousands.
+fn things(a: [u8], p: inside.Program, b: [u8], q: inside.Program) -> Vec<Change> {
+    let places: Map<u64, u64> = Map.new()
+    let sums: Vec<Sum> = []
+    for i in 0..p.symbols.len() {
+        let s = p.symbols[i]
+        if s.name_len == 0 { continue }
+        let key = inside.summary.hash(lasting(inside.summary.raw(a, s)))
+        if places.lookup(key) is .Some(at) { sums[at].before += s.size }
+        else { places.insert(key, sums.len()); sums.push(Sum { first: i, code: s.code, old: true, before: s.size, after: 0, in_old: true, in_new: false }) }
+    }
+    for i in 0..q.symbols.len() {
+        let s = q.symbols[i]
+        if s.name_len == 0 { continue }
+        let key = inside.summary.hash(lasting(inside.summary.raw(b, s)))
+        if places.lookup(key) is .Some(at) { sums[at].after += s.size; sums[at].in_new = true }
+        else { places.insert(key, sums.len()); sums.push(Sum { first: i, code: s.code, old: false, before: 0, after: s.size, in_old: false, in_new: true }) }
+    }
+    let all: Vec<Change> = []
+    for s in sums {
+        if s.before == s.after && s.in_old == s.in_new { continue }
+        let name = if s.old { inside.summary.name_of(a, p.symbols[s.first]) } else { inside.summary.name_of(b, q.symbols[s.first]) }
+        all.push(Change { name, code: s.code, before: if s.in_old { .Some(s.before) } else { .None }, after: if s.in_new { .Some(s.after) } else { .None } })
+    }
+    changed(move all)
+}
+
+/// A name without what a compiler changes in it from one build to the next.
+pub fn lasting(raw: [u8]) -> [u8] {
+    let n = raw.len()
+    // Blood: `$` and 32 letters. Rust: `17h`, 16 letters and `E`.
+    if n > 39 && raw[0] == 'b' && raw[n - 33] == '$' { return raw[0..n - 33] }
+    if n > 24 && raw[0] == '_' && raw[n - 1] == 'E' && raw[n - 20..n - 17] == b"17h" { return raw[0..n - 20] }
+    raw
+}
+
+// ---- the screen ----
+
+const MORE: str = "38;5;203"
+const LESS: str = "38;5;114"
+const DIM: str = "38;5;245"
+const BOLD: str = "1"
+
+fn signed(by: i64) -> str {
+    if by < 0 { "-${inside.screen.bytes((0 - by).to_u64())}" } else if by == 0 { "same" } else { "+${inside.screen.bytes(by.to_u64())}" }
+}
+
+fn tint(by: i64) -> str { if by > 0 { MORE } else if by < 0 { LESS } else { DIM } }
+
+fn times(before: u64, after: u64) -> str {
+    if before == 0 { return "" }
+    let by = (after.to_f64() - before.to_f64()) / before.to_f64() * 100.0
+    let tenths = (if by < 0.0 { 0.0 - by } else { by }) * 10.0 + 0.5
+    let n = tenths.to_u64()
+    "${if by < 0.0 { "-" } else { "+" }}${n / 10}.${n % 10}%"
+}
+
+pub fn show(from: str, p: inside.Program, to: str, q: inside.Program, c: Comparison, l: inside.screen.Look, all: bool) -> str {
+    let by = q.size.to_i64() - p.size.to_i64()
+    let old = inside.screen.file_name(from)
+    let new = inside.screen.file_name(to)
+    // Two builds often have the same name, in different folders.
+    if old == new { old = from.clone(); new = to.clone() }
+    let half = l.width / 2 - 4
+    let out = "${l.paint(BOLD, "${inside.screen.fit(old, half)} → ${inside.screen.fit(new, half)}")}\n"
+    if by == 0 { out.push("${inside.screen.bytes(p.size)}, both the same size\n") }
+    else { out.push("${inside.screen.bytes(p.size)} → ${inside.screen.bytes(q.size)}   ${l.paint(tint(by), "${signed(by)} (${times(p.size, q.size)})")}\n") }
+    if p.format != q.format || p.machine != q.machine {
+        out.push("${l.paint(DIM, "${p.system} ${p.what}, ${p.machine} → ${q.system} ${q.what}, ${q.machine}")}\n")
+    }
+    out.push("\n")
+    for k in inside.screen.kinds() {
+        let a = p.total(k)
+        let b = q.total(k)
+        if a == 0 && b == 0 { continue }
+        let d = b.to_i64() - a.to_i64()
+        out.push("  ${inside.screen.left(inside.screen.label(k), 13)}${inside.screen.right(inside.screen.bytes(a), 9)}  →${inside.screen.right(inside.screen.bytes(b), 9)}   ${l.paint(tint(d), inside.screen.right(signed(d), 9))}\n")
+    }
+
+    if c.blind != "" {
+        out.push("\n${l.paint(DIM, c.blind)}\n")
+        out.push(list(c.parts, "Changed parts", l, 12, all) { x => true })
+    } else {
+        out.push(list(c.things, "Grew", l, 6, all) { x => x.before.is_some() && x.by() > 0 })
+        out.push(list(c.things, "New", l, 6, all) { x => x.before.is_none() })
+        out.push(list(c.things, "Shrank", l, 6, all) { x => x.after.is_some() && x.by() < 0 })
+        out.push(list(c.things, "Gone", l, 6, all) { x => x.after.is_none() })
+        if c.things.len() == 0 { out.push("\n${l.paint(DIM, "Every function and named piece of data has the same size in both.")}\n") }
+        if c.owners.len() > 1 { out.push(list(c.owners, "By where the code is from", l, 5, all) { x => true }) }
+    }
+    if c.loads_more.len() + c.loads_less.len() > 0 { out.push("\n") }
+    if c.loads_more.len() > 0 { out.push("${l.paint(MORE, "Now also loads:")} ${inside.screen.wrap(std.text.join(c.loads_more, ", "), l.width - 17, 2)}\n") }
+    if c.loads_less.len() > 0 { out.push("${l.paint(LESS, "No longer loads:")} ${inside.screen.wrap(std.text.join(c.loads_less, ", "), l.width - 18, 2)}\n") }
+    out
+}
+
+/// The biggest changes that pass, and how much the rest adds up to.
+fn list(changes: Vec<Change>, title: str, l: inside.screen.Look, most: u64, all: bool, pass: Change -> bool) -> str {
+    let rows = ""
+    let count: u64 = 0
+    let sum: i64 = 0
+    let rest: i64 = 0
+    for c in changes {
+        if !pass(c) { continue }
+        count += 1
+        sum += c.by()
+        if count > most && !all { rest += c.by(); continue }
+        let sizes = match (c.before, c.after) {
+            (.Some(a), .Some(b)) => "${inside.screen.bytes(a)} → ${inside.screen.bytes(b)}",
+            _ => "",
+        }
+        let room = l.width.saturating_sub(14 + (if sizes == "" { 0u64 } else { 22u64 }))
+        let name = inside.screen.fit("${c.name}${if c.code { "" } else { " (data)" }}", room)
+        let line = "  ${l.paint(tint(c.by()), inside.screen.right(signed(c.by()), 9))}  ${if sizes == "" { name } else { "${inside.screen.left(name, room)} ${l.paint(DIM, inside.screen.right(sizes, 20))}" }}"
+        rows.push("$line\n")
+    }
+    if count == 0 { return "" }
+    if count > most && !all { rows.push("  ${l.paint(DIM, "${inside.screen.right(signed(rest), 9)}  in ${inside.screen.commas(count - most)} more")}\n") }
+    "\n${l.paint(BOLD, title)}  ${l.paint(DIM, signed(sum))}\n$rows"
+}

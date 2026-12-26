@@ -1,0 +1,605 @@
+/// Turns the names that compilers write into the names that people gave.
+namespace inside.names
+
+/// The readable form of a name, or the name itself when it can't be read.
+pub fn readable(raw: [u8]) -> str {
+    let text = if starts(raw, 0, b"blood$") { from_blood(raw) }
+        else if starts(raw, 0, b"_ZN") && is_old_rust(raw) { from_old_rust(raw) }
+        else if starts(raw, 0, b"_Z") || starts(raw, 0, b"__Z") { from_cpp(raw) }
+        else if starts(raw, 0, b"_R") { from_rust(raw) }
+        else if starts(raw, 0, b"?") { from_microsoft(raw) }
+        else { "" }
+    if text == "" { std.text.from_utf8_lossy(raw) } else { text }
+}
+
+@inline fn starts(d: [u8], at: u64, what: [u8]) -> bool { d.len() >= at + what.len() && d[at..at + what.len()] == what }
+
+fn is_digit(b: u64) -> bool { b >= '0' && b <= '9' }
+
+/// Reads a number and moves past it.
+fn number(d: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    while is_digit(inside.u8_at(d, at)) && n < 1000000 {
+        n = n * 10 + (inside.u8_at(d, at) - '0')
+        at += 1
+    }
+    n
+}
+
+// ---- where a name belongs ----
+
+/// The stretch of a name that says which library, namespace or package it's from. Empty when it doesn't say.
+pub fn owner(raw: [u8]) -> (u64, u64) {
+    if starts(raw, 0, b"blood$") { return blood_owner(raw) }
+    if starts(raw, 0, b"_ZN") || starts(raw, 0, b"_ZSt") { return cpp_owner(raw) }
+    if starts(raw, 0, b"_R") { return rust_owner(raw) }
+    if starts(raw, 0, b"_Z") { return (0, 0) }
+    // Go writes `github.com/someone/thing.(*Type).function`.
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == '/' { from = i }
+        if raw[i] == '[' || raw[i] == '(' { break }
+    }
+    let dot = std.bytes.find_byte(raw, from, raw.len(), '.')
+    if dot > 0 && dot < raw.len() { (0, dot) } else { (0, 0) }
+}
+
+/// `blood$std.rt.cache_give$..` belongs to `std.rt`, and `blood$std.Map.get$..` to `std`.
+fn blood_owner(raw: [u8]) -> (u64, u64) {
+    let end = std.bytes.find_byte(raw, 6, raw.len(), '$')
+    let last: u64 = 6
+    let part: u64 = 6
+    for i in 6..end {
+        if raw[i] == '<' || raw[i] == '[' || raw[i] == '(' { break }
+        if raw[i] != '.' { continue }
+        if raw[part] >= 'A' && raw[part] <= 'Z' { break }
+        last = i
+        part = i + 1
+    }
+    (6, last)
+}
+
+fn cpp_owner(raw: [u8]) -> (u64, u64) {
+    let at: u64 = if raw[2] == 'N' { 3 } else { 2 }
+    while at < raw.len() && (raw[at] == 'K' || raw[at] == 'V' || raw[at] == 'R' || raw[at] == 'O') { at += 1 }
+    // `S` is short for the standard library.
+    if inside.u8_at(raw, at) == 'S' { return (at, at + 2) }
+    let len = number(raw, mut at)
+    let end = std.num.min(at + len, raw.len())
+    if len == 0 { return (0, 0) }
+    // `_$LT$alloc..vec..Vec$LT$T$GT$$u20$as..` belongs to `alloc`.
+    if raw[at] == '_' && starts(raw, at + 1, b"$LT$") {
+        at += 5
+        while starts(raw, at, b"$RF$") || starts(raw, at, b"mut$") { at += 4 }
+        let stop = at
+        while stop < end && (raw[stop] | 32u8 >= 'a' && raw[stop] | 32u8 <= 'z' || is_digit(raw[stop].to_u64()) || raw[stop] == '_') { stop += 1 }
+        return if starts(raw, stop, b"..") { (at, stop) } else { (0, 0) }
+    }
+    // In a class without a namespace, the class is what it belongs to. `N3foo3barE` always has two parts.
+    (at, end)
+}
+
+fn rust_owner(raw: [u8]) -> (u64, u64) {
+    let at: u64 = 2
+    for _ in 0..64 {
+        let c = inside.u8_at(raw, at)
+        if c == 'N' { at += 2; continue }
+        if c == 'I' || c == 'Y' { at += 1; continue }
+        if c == 'M' || c == 'X' { at += 1; skip_mark(raw, mut at); continue }
+        if c != 'C' { return (0, 0) }
+        at += 1
+        skip_mark(raw, mut at)
+        let len = number(raw, mut at)
+        if inside.u8_at(raw, at) == '_' { at += 1 }
+        return (std.num.min(at, raw.len()), std.num.min(at + len, raw.len()))
+    }
+    (0, 0)
+}
+
+/// Rust tells two things with one name apart with `s`, a number and `_`.
+fn skip_mark(d: [u8], mut at: u64) {
+    if inside.u8_at(d, at) != 's' { return }
+    while at < d.len() && d[at] != '_' { at += 1 }
+    at += 1
+}
+
+// ---- Blood ----
+
+fn from_blood(raw: [u8]) -> str {
+    let end = raw.len()
+    // The last 32 letters tell versions of a function apart.
+    if raw.len() > 39 && raw[raw.len() - 33] == '$' { end = raw.len() - 33 }
+    std.text.from_utf8_lossy(raw[6..end])
+}
+
+// ---- Microsoft's C++ ----
+
+/// `?name@inner@outer@@..`, when it's no more than plain names.
+fn from_microsoft(raw: [u8]) -> str {
+    let end = std.bytes.find(raw, 0, raw.len(), b"@@")
+    if end == raw.len() { return "" }
+    let from: u64 = 1
+    let special = ""
+    if starts(raw, 1, b"?0") { special = "new"; from = 3 } else if starts(raw, 1, b"?1") { special = "~"; from = 3 }
+    let whole = std.text.from_utf8_lossy(raw[from..end])
+    if whole.contains("?") || whole.contains("$") { return "" }
+    let parts = whole.split("@")
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("::") }
+        out.push(parts[parts.len() - 1 - i])
+    }
+    if special == "new" { "$out::${parts[0]}" } else if special == "~" { "$out::~${parts[0]}" } else { out }
+}
+
+// ---- Rust, before 2026 ----
+
+fn is_old_rust(raw: [u8]) -> bool {
+    if raw.len() < 24 { return false }
+    let end = std.bytes.find(raw, 0, raw.len(), b"17h")
+    while end < raw.len() {
+        if end + 20 <= raw.len() && raw[end + 19] == 'E' && (end + 20 == raw.len() || raw[end + 20] == '.') { return true }
+        end = std.bytes.find(raw, end + 1, raw.len(), b"17h")
+    }
+    false
+}
+
+fn from_old_rust(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 3
+    while at < raw.len() && raw[at] != 'E' {
+        let len = number(raw, mut at)
+        if len == 0 || at + len > raw.len() { return "" }
+        let part = raw[at..at + len]
+        at += len
+        if len == 17 && part[0] == 'h' && inside.u8_at(raw, at) == 'E' { break }
+        if out.len() > 0 { out.push_str("::") }
+        let i: u64 = if part[0] == '_' && len > 1 && part[1] == '$' { 1 } else { 0 }
+        while i < len {
+            if part[i] == '.' && i + 1 < len && part[i + 1] == '.' { out.push_str("::"); i += 2; continue }
+            if part[i] == '$' {
+                let end = std.bytes.find_byte(part, i + 1, len, '$')
+                if end < len {
+                    let code = std.text.from_utf8_lossy(part[i + 1..end])
+                    out.push_str(match code { "LT" => "<", "GT" => ">", "RF" => "&", "BP" => "*", "C" => ",", "LP" => "(", "RP" => ")", "SP" => "@", "u20" => " ", "u27" => "'", "u5b" => "[", "u5d" => "]", "u7b" => "{", "u7d" => "}", "u3b" => ";", "u2b" => "+", "u22" => "\"", _ => "?" })
+                    i = end + 1
+                    continue
+                }
+            }
+            out.push_byte(part[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- Rust, now ----
+
+/// How far reading has come. `bad` is set when the name makes no sense, and then nothing more is read.
+struct Cursor { at: u64, bad: bool = false, depth: u64 = 0, steps: u64 = 0, known: Vec<str> = [], last: str = "" }
+
+/// Keeps a hostile name from taking forever.
+fn enter(mut c: Cursor) -> bool {
+    c.depth += 1
+    c.steps += 1
+    if c.depth > 64 || c.steps > 4000 { c.bad = true }
+    !c.bad
+}
+
+/// Takes the next letter.
+fn next(d: [u8], mut c: Cursor) -> u8 {
+    if c.at >= d.len() { c.bad = true; return 0u8 }
+    c.at += 1
+    d[c.at - 1]
+}
+
+fn eat(d: [u8], mut c: Cursor, b: u8) -> bool {
+    if c.at < d.len() && d[c.at] == b { c.at += 1; true } else { false }
+}
+
+fn from_rust(raw: [u8]) -> str {
+    let c = Cursor { at: 2 }
+    let out = rust_path(raw, mut c)
+    if c.bad { "" } else { out }
+}
+
+fn rust_name(d: [u8], mut c: Cursor) -> str {
+    let coded = eat(d, mut c, 'u')
+    let len = number(d, mut c.at)
+    eat(d, mut c, '_')
+    if !inside.fits(d, c.at, len) { c.bad = true; return "" }
+    let from = c.at
+    c.at += len
+    if coded { "{${std.text.from_utf8_lossy(d[from..from + len])}}" } else { std.text.from_utf8_lossy(d[from..from + len]) }
+}
+
+/// A number in letters and digits, up to `_`.
+fn base62(d: [u8], mut c: Cursor) -> u64 {
+    if eat(d, mut c, '_') { return 0 }
+    let n: u64 = 0
+    loop {
+        let b = next(d, mut c)
+        if c.bad { return 0 }
+        if b == '_' { return n.saturating_add(1) }
+        let v = if is_digit(b.to_u64()) { b - '0' } else if b >= 'a' && b <= 'z' { b - 'a' + 10 } else if b >= 'A' && b <= 'Z' { b - 'A' + 36 } else { c.bad = true; return 0 }
+        n = n.saturating_mul(62).saturating_add(v.to_u64())
+    }
+}
+
+/// Reads again something that came earlier in the name.
+fn again(d: [u8], mut c: Cursor, path: bool) -> str {
+    let here = c.at - 1
+    let to = 2 + base62(d, mut c)
+    if c.bad || to >= here { c.bad = true; return "" }
+    let back = c.at
+    c.at = to
+    let out = if path { rust_path(d, mut c) } else { rust_type(d, mut c) }
+    c.at = back
+    out
+}
+
+fn rust_path(d: [u8], mut c: Cursor) -> str {
+    if !enter(mut c) { return "" }
+    let b = next(d, mut c)
+    let out = match b {
+        'C' => { mark(d, mut c); rust_name(d, mut c) },
+        'M' => { mark(d, mut c); rust_path(d, mut c); "<${rust_type(d, mut c)}>" },
+        'X' => {
+            mark(d, mut c)
+            rust_path(d, mut c)
+            let of = rust_type(d, mut c)
+            "<$of as ${rust_path(d, mut c)}>"
+        },
+        'Y' => {
+            let of = rust_type(d, mut c)
+            "<$of as ${rust_path(d, mut c)}>"
+        },
+        'N' => {
+            let space = next(d, mut c)
+            let of = rust_path(d, mut c)
+            mark(d, mut c)
+            let name = rust_name(d, mut c)
+            if space == 'C' { "$of::{closure}" } else if name == "" { of } else { "$of::$name" }
+        },
+        'I' => {
+            let of = rust_path(d, mut c)
+            "$of<${rust_list(d, mut c)}>"
+        },
+        'B' => again(d, mut c, true),
+        _ => { c.bad = true; "" },
+    }
+    c.depth -= 1
+    if out.len() > 4096 { c.bad = true }
+    out
+}
+
+fn mark(d: [u8], mut c: Cursor) { if eat(d, mut c, 's') { let _ = base62(d, mut c) } }
+
+/// Types and such up to an `E`.
+fn rust_list(d: [u8], mut c: Cursor) -> str {
+    let all: Vec<str> = []
+    while !c.bad && !eat(d, mut c, 'E') {
+        if eat(d, mut c, 'L') { base62(d, mut c); continue }
+        all.push(if eat(d, mut c, 'K') { rust_const(d, mut c) } else { rust_type(d, mut c) })
+    }
+    std.text.join(all, ", ")
+}
+
+fn rust_const(d: [u8], mut c: Cursor) -> str {
+    if eat(d, mut c, 'p') { return "_" }
+    if eat(d, mut c, 'B') { return again(d, mut c, false) }
+    let type = next(d, mut c)
+    let n: u64 = 0
+    let minus = eat(d, mut c, 'n')
+    loop {
+        let b = next(d, mut c)
+        if c.bad || b == '_' { break }
+        let v = if is_digit(b.to_u64()) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { c.bad = true; break }
+        n = n.wrapping_mul(16).wrapping_add(v.to_u64())
+    }
+    if type == 'b' { if n == 1 { "true" } else { "false" } } else if minus { "-$n" } else { "$n" }
+}
+
+fn rust_type(d: [u8], mut c: Cursor) -> str {
+    if !enter(mut c) { return "" }
+    let b = next(d, mut c)
+    let out = match b {
+        'a' => "i8", 'b' => "bool", 'c' => "char", 'd' => "f64", 'e' => "str", 'f' => "f32", 'h' => "u8", 'i' => "isize", 'j' => "usize", 'l' => "i32", 'm' => "u32",
+        'n' => "i128", 'o' => "u128", 's' => "i16", 't' => "u16", 'u' => "()", 'v' => "...", 'x' => "i64", 'y' => "u64", 'z' => "!", 'p' => "_",
+        'A' => {
+            let of = rust_type(d, mut c)
+            "[$of; ${rust_const(d, mut c)}]"
+        },
+        'S' => "[${rust_type(d, mut c)}]",
+        'T' => "(${rust_list(d, mut c)})",
+        'R' => { if eat(d, mut c, 'L') { base62(d, mut c) }; "&${rust_type(d, mut c)}" },
+        'Q' => { if eat(d, mut c, 'L') { base62(d, mut c) }; "&mut ${rust_type(d, mut c)}" },
+        'P' => "*const ${rust_type(d, mut c)}",
+        'O' => "*mut ${rust_type(d, mut c)}",
+        'F' => {
+            if eat(d, mut c, 'G') { base62(d, mut c) }
+            eat(d, mut c, 'U')
+            if eat(d, mut c, 'K') { if !eat(d, mut c, 'C') { rust_name(d, mut c) } }
+            let takes = rust_list(d, mut c)
+            let gives = rust_type(d, mut c)
+            if gives == "()" { "fn($takes)" } else { "fn($takes) -> $gives" }
+        },
+        'D' => {
+            if eat(d, mut c, 'G') { base62(d, mut c) }
+            let all: Vec<str> = []
+            while !c.bad && !eat(d, mut c, 'E') {
+                let of = rust_path(d, mut c)
+                while eat(d, mut c, 'p') { rust_name(d, mut c); rust_type(d, mut c) }
+                all.push(of)
+            }
+            if eat(d, mut c, 'L') { base62(d, mut c) }
+            "dyn ${std.text.join(all, " + ")}"
+        },
+        'B' => again(d, mut c, false),
+        _ => { c.at -= 1; rust_path(d, mut c) },
+    }
+    if c.depth > 0 { c.depth -= 1 }
+    if out.len() > 4096 { c.bad = true }
+    out
+}
+
+// ---- C++ on Linux and Macs ----
+
+fn from_cpp(raw: [u8]) -> str {
+    let c = Cursor { at: if raw[1] == '_' { 3 } else { 2 } }
+    let out = cpp_encoding(raw, mut c)
+    if c.bad || out == "" { return "" }
+    out.replace("std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>", "std::string").replace("std::__cxx11::", "std::").replace("std::__1::", "std::")
+}
+
+fn cpp_encoding(d: [u8], mut c: Cursor) -> str {
+    if starts(d, c.at, b"TV") { c.at += 2; return "table of functions for ${cpp_type(d, mut c)}" }
+    if starts(d, c.at, b"TT") { c.at += 2; return "table of tables for ${cpp_type(d, mut c)}" }
+    if starts(d, c.at, b"TI") { c.at += 2; return "type information for ${cpp_type(d, mut c)}" }
+    if starts(d, c.at, b"TS") { c.at += 2; return "type name for ${cpp_type(d, mut c)}" }
+    if starts(d, c.at, b"GV") { c.at += 2; return "once-only guard for ${cpp_name(d, mut c)}" }
+    if starts(d, c.at, b"Th") || starts(d, c.at, b"Tv") {
+        c.at += 2
+        while c.at < d.len() && d[c.at] != '_' { c.at += 1 }
+        c.at += 1
+        if d[std.num.min(3, d.len() - 1)] == 'v' { while c.at < d.len() && d[c.at] != '_' { c.at += 1 }; c.at += 1 }
+        return "${cpp_encoding(d, mut c)} (way in)"
+    }
+    cpp_name(d, mut c)
+}
+
+fn cpp_name(d: [u8], mut c: Cursor) -> str {
+    if !enter(mut c) { return "" }
+    let out = ""
+    let b = inside.u8_at(d, c.at)
+    if b == 'N' { c.at += 1; out = cpp_nested(d, mut c) }
+    else if b == 'Z' {
+        // Something inside a function.
+        c.at += 1
+        let of = cpp_encoding(d, mut c)
+        while !c.bad && !eat(d, mut c, 'E') { cpp_type(d, mut c) }
+        if eat(d, mut c, 's') { out = of } else {
+            if eat(d, mut c, 'd') { number(d, mut c.at); eat(d, mut c, '_') }
+            out = "$of::${cpp_name(d, mut c)}"
+        }
+        if eat(d, mut c, '_') { eat(d, mut c, '_'); number(d, mut c.at); if c.at < d.len() && d[c.at] == '_' { c.at += 1 } }
+    } else {
+        if b == 'S' && inside.u8_at(d, c.at + 1) != 't' { out = cpp_known(d, mut c) }
+        else {
+            let lead = if b == 'S' { c.at += 2; "std::" } else { "" }
+            out = "$lead${cpp_plain(d, mut c)}"
+            if inside.u8_at(d, c.at) == 'I' { c.known.push(out.clone()) }
+        }
+        if inside.u8_at(d, c.at) == 'I' { out.push(cpp_args(d, mut c)) }
+    }
+    c.depth = c.depth.saturating_sub(1)
+    if out.len() > 4096 { c.bad = true }
+    out
+}
+
+fn cpp_nested(d: [u8], mut c: Cursor) -> str {
+    while eat(d, mut c, 'r') || eat(d, mut c, 'V') || eat(d, mut c, 'K') {}
+    if !eat(d, mut c, 'R') { eat(d, mut c, 'O') }
+    let out = ""
+    let last = "" // the name of the class so far, which its constructors share
+    let added = false
+    while !c.bad && !eat(d, mut c, 'E') {
+        let b = inside.u8_at(d, c.at)
+        let after = inside.u8_at(d, c.at + 1)
+        added = true
+        if b == 'S' && after == 't' { c.at += 2; out = "std"; added = false; continue }
+        if b == 'S' { out = cpp_known(d, mut c); last = last_part(out); added = false; continue }
+        if b == 'M' { c.at += 1; continue }
+        if b == 'I' { out.push(cpp_args(d, mut c)) }
+        else if b == 'T' { out = cpp_type(d, mut c); added = false; continue }
+        else if b == 'C' && (after >= '1' && after <= '5' || after == 'I') { c.at += 2; if after == 'I' { c.at += 1; cpp_type(d, mut c) }; out.push("::$last") }
+        else if b == 'D' && after >= '0' && after <= '5' { c.at += 2; out.push("::~$last") }
+        else {
+            last = cpp_plain(d, mut c)
+            out = if out == "" { last.clone() } else { "$out::$last" }
+        }
+        if out.len() > 4096 { c.bad = true }
+        c.known.push(out.clone())
+    }
+    // The whole name only counts as seen when it's a type, and then the type adds it.
+    if added && c.known.len() > 0 { let _ = c.known.pop() ?? "" }
+    out
+}
+
+/// What comes after the last `::` that isn't between `<` and `>`.
+fn last_part(name: str) -> str {
+    let d: [u8] = name
+    let end = std.bytes.find_byte(d, 0, d.len(), '<')
+    let from: u64 = 0
+    for i in 0..end { if d[i] == ':' { from = i + 1 } }
+    std.text.from_utf8_lossy(d[from..end])
+}
+
+/// One name, without what it's in.
+fn cpp_plain(d: [u8], mut c: Cursor) -> str {
+    eat(d, mut c, 'L')
+    let b = inside.u8_at(d, c.at)
+    let out = ""
+    if is_digit(b) {
+        let len = number(d, mut c.at)
+        if len == 0 || !inside.fits(d, c.at, len) { c.bad = true; return "" }
+        out = std.text.from_utf8_lossy(d[c.at..c.at + len])
+        c.at += len
+        if out.starts_with("_GLOBAL__N") { out = "(private)" }
+    } else if starts(d, c.at, b"Ul") {
+        c.at += 2
+        while !c.bad && !eat(d, mut c, 'E') { cpp_type(d, mut c) }
+        number(d, mut c.at)
+        eat(d, mut c, '_')
+        out = "{lambda}"
+    } else if starts(d, c.at, b"Ut") {
+        c.at += 2
+        number(d, mut c.at)
+        eat(d, mut c, '_')
+        out = "{unnamed}"
+    } else { out = cpp_operator(d, mut c) }
+    while eat(d, mut c, 'B') { let len = number(d, mut c.at); c.at += len }
+    out
+}
+
+fn cpp_operator(d: [u8], mut c: Cursor) -> str {
+    if !inside.fits(d, c.at, 2) { c.bad = true; return "" }
+    let code = std.text.from_utf8_lossy(d[c.at..c.at + 2])
+    c.at += 2
+    if code == "cv" { return "operator ${cpp_type(d, mut c)}" }
+    if code == "li" { return "operator\"\" ${cpp_plain(d, mut c)}" }
+    let sign = match code {
+        "nw" => " new", "na" => " new[]", "dl" => " delete", "da" => " delete[]", "ps" => "+", "ng" => "-", "ad" => "&", "de" => "*", "co" => "~", "pl" => "+", "mi" => "-",
+        "ml" => "*", "dv" => "/", "rm" => "%", "an" => "&", "or" => "|", "eo" => "^", "aS" => "=", "pL" => "+=", "mI" => "-=", "mL" => "*=", "dV" => "/=", "rM" => "%=",
+        "aN" => "&=", "oR" => "|=", "eO" => "^=", "ls" => "<<", "rs" => ">>", "lS" => "<<=", "rS" => ">>=", "eq" => "==", "ne" => "!=", "lt" => "<", "gt" => ">", "le" => "<=",
+        "ge" => ">=", "ss" => "<=>", "nt" => "!", "aa" => "&&", "oo" => "||", "pp" => "++", "mm" => "--", "cm" => ",", "pm" => "->*", "pt" => "->", "cl" => "()", "ix" => "[]", "qu" => "?",
+        "aw" => " co_await", _ => "",
+    }
+    if sign == "" { c.bad = true }
+    "operator$sign"
+}
+
+/// `S_`, `S0_`.. stand for what came before, and some letters for parts of the standard library.
+fn cpp_known(d: [u8], mut c: Cursor) -> str {
+    c.at += 1
+    let b = next(d, mut c)
+    let i: u64 = 0
+    match b {
+        'a' => { return "std::allocator" }, 'b' => { return "std::basic_string" }, 's' => { return "std::string" }, 'i' => { return "std::istream" },
+        'o' => { return "std::ostream" }, 'd' => { return "std::iostream" }, 't' => { return "std" }, '_' => {},
+        _ => {
+            c.at -= 1
+            loop {
+                let x = next(d, mut c)
+                if c.bad { return "" }
+                if x == '_' { break }
+                let v = if is_digit(x.to_u64()) { x - '0' } else if x >= 'A' && x <= 'Z' { x - 'A' + 10 } else { c.bad = true; return "" }
+                i = i.saturating_mul(36).saturating_add(v.to_u64())
+            }
+            i = i.saturating_add(1)
+        },
+    }
+    if i >= c.known.len() { c.bad = true; return "" }
+    c.known[i].clone()
+}
+
+fn cpp_args(d: [u8], mut c: Cursor) -> str {
+    if !enter(mut c) { return "" }
+    c.at += 1
+    let all: Vec<str> = []
+    cpp_arg_list(d, mut c, mut all)
+    c.depth = c.depth.saturating_sub(1)
+    "<${std.text.join(all, ", ")}>"
+}
+
+fn cpp_arg_list(d: [u8], mut c: Cursor, mut all: Vec<str>) {
+    while !c.bad && !eat(d, mut c, 'E') {
+        let b = inside.u8_at(d, c.at)
+        if b == 'J' {
+            c.at += 1
+            if enter(mut c) { cpp_arg_list(d, mut c, mut all) }
+            c.depth = c.depth.saturating_sub(1)
+        }
+        else if b == 'L' { c.at += 1; all.push(cpp_literal(d, mut c)) }
+        else if b == 'X' { c.bad = true } // a sum or such, worked out by the compiler
+        else { all.push(cpp_type(d, mut c)) }
+    }
+}
+
+fn cpp_literal(d: [u8], mut c: Cursor) -> str {
+    if starts(d, c.at, b"_Z") {
+        c.at += 2
+        let of = cpp_encoding(d, mut c)
+        while !c.bad && !eat(d, mut c, 'E') { cpp_type(d, mut c) }
+        return "&$of"
+    }
+    let type = cpp_type(d, mut c)
+    let from = std.num.min(c.at, d.len())
+    let end = std.bytes.find_byte(d, from, d.len(), 'E')
+    if end == d.len() { c.bad = true; return "" }
+    let value = std.text.from_utf8_lossy(d[from..end])
+    c.at = end + 1
+    if type == "bool" { if value == "1" { "true" } else { "false" } } else if value == "" { type } else { value.replace("n", "-") }
+}
+
+fn cpp_type(d: [u8], mut c: Cursor) -> str {
+    if !enter(mut c) { return "" }
+    let b = next(d, mut c)
+    let simple = match b {
+        'v' => "void", 'w' => "wchar_t", 'b' => "bool", 'c' => "char", 'a' => "signed char", 'h' => "unsigned char", 's' => "short", 't' => "unsigned short", 'i' => "int",
+        'j' => "unsigned int", 'l' => "long", 'm' => "unsigned long", 'x' => "long long", 'y' => "unsigned long long", 'n' => "__int128", 'o' => "unsigned __int128",
+        'f' => "float", 'd' => "double", 'e' => "long double", 'g' => "__float128", 'z' => "...", _ => "",
+    }
+    if simple != "" { c.depth = c.depth.saturating_sub(1); return simple }
+    let add = true
+    let out = match b {
+        'P' => "${cpp_type(d, mut c)}*",
+        'R' => "${cpp_type(d, mut c)}&",
+        'O' => "${cpp_type(d, mut c)}&&",
+        'K' => "${cpp_type(d, mut c)} const",
+        'V' | 'r' => { eat(d, mut c, 'K'); cpp_type(d, mut c) },
+        'F' => {
+            eat(d, mut c, 'Y')
+            let gives = cpp_type(d, mut c)
+            let takes: Vec<str> = []
+            while !c.bad && !eat(d, mut c, 'E') { if !eat(d, mut c, 'R') && !eat(d, mut c, 'O') || inside.u8_at(d, c.at) != 'E' { takes.push(cpp_type(d, mut c)) } }
+            "$gives (${if takes.len() == 1 && takes[0] == "void" { "" } else { std.text.join(takes, ", ") }})"
+        },
+        'A' => {
+            let n = number(d, mut c.at)
+            if !eat(d, mut c, '_') { c.bad = true }
+            "${cpp_type(d, mut c)}[$n]"
+        },
+        'M' => {
+            let of = cpp_type(d, mut c)
+            "${cpp_type(d, mut c)} $of::*"
+        },
+        'T' => { number(d, mut c.at); while c.at < d.len() && d[c.at] >= 'A' && d[c.at] <= 'Z' { c.at += 1 }; if !eat(d, mut c, '_') { c.bad = true }; "T" },
+        'D' => {
+            let x = next(d, mut c)
+            add = false
+            match x {
+                'p' => { add = true; cpp_type(d, mut c) }, 'n' => "nullptr_t", 'i' => "char32_t", 's' => "char16_t", 'u' => "char8_t", 'a' => "auto", 'c' => "decltype(auto)", 'h' => "half",
+                'o' => cpp_type(d, mut c),
+                'F' => { number(d, mut c.at); eat(d, mut c, '_'); "float" },
+                'v' => { add = true; let n = number(d, mut c.at); eat(d, mut c, '_'); "${cpp_type(d, mut c)} x$n" },
+                _ => { c.bad = true; "" },
+            }
+        },
+        'S' => {
+            c.at -= 1
+            if inside.u8_at(d, c.at + 1) == 't' { cpp_name(d, mut c) }
+            else {
+                let of = cpp_known(d, mut c)
+                if inside.u8_at(d, c.at) == 'I' { of.push(cpp_args(d, mut c)) } else { add = false }
+                of
+            }
+        },
+        'u' => { add = false; cpp_plain(d, mut c) },
+        _ => { c.at -= 1; if b == 'N' || b == 'Z' || is_digit(b.to_u64()) { cpp_name(d, mut c) } else { c.bad = true; "" } },
+    }
+    c.depth = c.depth.saturating_sub(1)
+    if out.len() > 4096 { c.bad = true }
+    if add { c.known.push(out.clone()) }
+    out
+}

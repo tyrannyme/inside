@@ -1,0 +1,370 @@
+/// Reads programs for Linux, Android and the BSDs.
+namespace inside.elf
+
+struct Section { name: str, type: u64, flags: u64, addr: u64, at: u64, size: u64, link: u64, info: u64 }
+@derive(Copy) struct Segment { type: u64, flags: u64, at: u64, addr: u64, in_file: u64, in_memory: u64 }
+
+const WRITE: u64 = 1
+const LOADED: u64 = 2
+const RUNS: u64 = 4
+
+// Types of section.
+const SYMTAB: u64 = 2
+const STRTAB: u64 = 3
+const RELA: u64 = 4
+const DYNAMIC: u64 = 6
+const NOTE: u64 = 7
+const NOBITS: u64 = 8
+const REL: u64 = 9
+const DYNSYM: u64 = 11
+
+// Types of file.
+const OBJECT: u64 = 1
+const PROGRAM: u64 = 2
+const SHARED: u64 = 3
+const CORE: u64 = 4
+
+struct Header { wide: bool, big: bool, type: u64, machine: u64, abi: u64, header_size: u64, sections: u64, section_size: u64, section_count: u64, names: u64, segments: u64, segment_size: u64, segment_count: u64 }
+
+/// What it says about its libraries.
+pub struct Dynamic { needed: Vec<str> = [], rpath: str = "", runpath: str = "", soname: str = "", program: bool = false }
+
+pub fn is_elf(d: [u8]) -> bool { d.len() >= 16 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F' }
+
+/// A number as wide as the program's addresses.
+fn word(d: [u8], at: u64, h: Header) -> u64 { if h.wide { inside.u64_at(d, at, h.big) } else { inside.u32_at(d, at, h.big) } }
+
+fn header(d: [u8]) -> Header {
+    let wide = inside.u8_at(d, 4) == 2
+    let big = inside.u8_at(d, 5) == 2
+    let h = Header {
+        wide, big, type: inside.u16_at(d, 16, big), machine: inside.u16_at(d, 18, big), abi: inside.u8_at(d, 7)
+        header_size: inside.u16_at(d, if wide { 52 } else { 40 }, big)
+        segments: if wide { inside.u64_at(d, 32, big) } else { inside.u32_at(d, 28, big) }
+        sections: if wide { inside.u64_at(d, 40, big) } else { inside.u32_at(d, 32, big) }
+        segment_size: inside.u16_at(d, if wide { 54 } else { 42 }, big)
+        segment_count: inside.u16_at(d, if wide { 56 } else { 44 }, big)
+        section_size: inside.u16_at(d, if wide { 58 } else { 46 }, big)
+        section_count: inside.u16_at(d, if wide { 60 } else { 48 }, big)
+        names: inside.u16_at(d, if wide { 62 } else { 50 }, big)
+    }
+    // Counts too big for the header are in the first section.
+    if h.sections > 0 && h.sections < d.len() {
+        let first = section(d, h.sections, h)
+        if h.section_count == 0 { h.section_count = first.size }
+        if h.names == 0xffff { h.names = first.link }
+        if h.segment_count == 0xffff { h.segment_count = first.info }
+    }
+    h
+}
+
+fn section(d: [u8], at: u64, h: Header) -> Section {
+    let b = h.big
+    if h.wide {
+        Section { name: "", type: inside.u32_at(d, at + 4, b), flags: inside.u64_at(d, at + 8, b), addr: inside.u64_at(d, at + 16, b), at: inside.u64_at(d, at + 24, b), size: inside.u64_at(d, at + 32, b), link: inside.u32_at(d, at + 40, b), info: inside.u32_at(d, at + 44, b) }
+    } else {
+        Section { name: "", type: inside.u32_at(d, at + 4, b), flags: inside.u32_at(d, at + 8, b), addr: inside.u32_at(d, at + 12, b), at: inside.u32_at(d, at + 16, b), size: inside.u32_at(d, at + 20, b), link: inside.u32_at(d, at + 24, b), info: inside.u32_at(d, at + 28, b) }
+    }
+}
+
+/// How many whole entries of a table are really in the file.
+fn count_of(d: [u8], at: u64, each: u64, count: u64) -> u64 {
+    if each == 0 || at >= d.len() { 0 } else { std.num.min(count, (d.len() - at) / each) }
+}
+
+fn sections(d: [u8], h: Header) -> Vec<Section> {
+    let out: Vec<Section> = []
+    if h.sections == 0 || h.section_size < (if h.wide { 64u64 } else { 40u64 }) { return out }
+    let count = count_of(d, h.sections, h.section_size, h.section_count)
+    let names = if h.names < count { section(d, h.sections + h.names * h.section_size, h).at } else { d.len() }
+    for i in 0..count {
+        let at = h.sections + i * h.section_size
+        let s = section(d, at, h)
+        s.name = inside.text_at(d, names.saturating_add(inside.u32_at(d, at, h.big)), d.len())
+        out.push(s)
+    }
+    out
+}
+
+fn segments(d: [u8], h: Header) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    if h.segments == 0 || h.segment_size < (if h.wide { 56u64 } else { 32u64 }) { return out }
+    let b = h.big
+    for i in 0..count_of(d, h.segments, h.segment_size, h.segment_count) {
+        let at = h.segments + i * h.segment_size
+        out.push(if h.wide {
+            Segment { type: inside.u32_at(d, at, b), flags: inside.u32_at(d, at + 4, b), at: inside.u64_at(d, at + 8, b), addr: inside.u64_at(d, at + 16, b), in_file: inside.u64_at(d, at + 32, b), in_memory: inside.u64_at(d, at + 40, b) }
+        } else {
+            Segment { type: inside.u32_at(d, at, b), flags: inside.u32_at(d, at + 24, b), at: inside.u32_at(d, at + 4, b), addr: inside.u32_at(d, at + 8, b), in_file: inside.u32_at(d, at + 16, b), in_memory: inside.u32_at(d, at + 20, b) }
+        })
+    }
+    out
+}
+
+/// Where in the file the byte is that will be at `addr` in memory, or the file's end.
+fn place(d: [u8], segs: Vec<Segment>, addr: u64) -> u64 {
+    for s in segs {
+        if s.type == 1 && addr >= s.addr && addr - s.addr < s.in_file { return std.num.min(s.at.saturating_add(addr - s.addr), d.len()) }
+    }
+    d.len()
+}
+
+/// Reads only what a program or library says about the libraries it needs.
+pub fn dynamic(d: [u8]) -> Dynamic {
+    let h = header(d)
+    dynamic_of(d, h, segments(d, h))
+}
+
+fn dynamic_of(d: [u8], h: Header, segs: Vec<Segment>) -> Dynamic {
+    let out = Dynamic {}
+    let table = d.len()
+    let size: u64 = 0
+    for s in segs { if s.type == 2 && s.at < d.len() { table = s.at; size = s.in_file } }
+    let each: u64 = if h.wide { 16 } else { 8 }
+    let texts = d.len()
+    let entries: Vec<(u64, u64)> = []
+    for i in 0..count_of(d, table, each, size / each) {
+        let tag = word(d, table + i * each, h)
+        let value = word(d, table + i * each + each / 2, h)
+        if tag == 0 { break }
+        if tag == 5 { texts = place(d, segs, value) }
+        else if tag == 0x6ffffffb { out.program = value & 0x08000000 != 0 }
+        else if tag == 1 || tag == 14 || tag == 15 || tag == 29 { entries.push((tag, value)) }
+    }
+    for e in entries {
+        let text = inside.text_at(d, texts.saturating_add(e.1), d.len())
+        if e.0 == 1 { out.needed.push(text) }
+        else if e.0 == 14 { out.soname = text }
+        else if e.0 == 15 { out.rpath = text }
+        else { out.runpath = text }
+    }
+    out
+}
+
+/// Whether both are for the same kind of processor, so that one can load the other.
+pub fn same_machine(a: [u8], b: [u8]) -> bool { is_elf(a) && is_elf(b) && a.len() >= 20 && b.len() >= 20 && a[4..6] == b[4..6] && a[18..20] == b[18..20] }
+
+pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
+    if d.len() < 52 || (inside.u8_at(d, 4) == 2 && d.len() < 64) { fail inside.NotAProgram { why: "is a Linux program that was cut short: not even its first 64 bytes are here" } }
+    if d[4] != 1 && d[4] != 2 || d[5] != 1 && d[5] != 2 { fail inside.NotAProgram { why: "starts like a Linux program, but the rest of its header makes no sense" } }
+    let h = header(d)
+    let segs = segments(d, h)
+    let secs = sections(d, h)
+    let dyn = dynamic_of(d, h, segs)
+    let interpreter = ""
+    for s in segs { if s.type == 3 { interpreter = inside.text_at(d, s.at, s.at.saturating_add(s.in_file)) } }
+
+    let p = inside.Program { size: d.len(), format: "ELF", system: system(d, h, secs, interpreter, dyn), machine: "${machine(h)}, ${if h.wide { "64" } else { "32" }}-bit", what: "" }
+    p.what = match h.type {
+        1 => if has(secs, ".modinfo") { "kernel module" } else { "object file" },
+        2 => "program",
+        3 => if interpreter != "" || dyn.program { "program" } else { "library" },
+        4 => "crash dump",
+        _ => "file",
+    }
+
+    let parts: Vec<inside.Part> = [inside.Part { at: 0, len: h.header_size, kind: .Headers, name: "ELF header" }]
+    parts.push(inside.Part { at: h.segments, len: h.segment_size.saturating_mul(h.segment_count), kind: .Headers, name: "program headers" })
+    parts.push(inside.Part { at: h.sections, len: h.section_size.saturating_mul(h.section_count), kind: .Headers, name: "section headers" })
+
+    let debug: u64 = 0
+    let names: u64 = 0
+    let notes: u64 = 0
+    let beyond = h.sections > d.len() || h.segments > d.len()
+    if h.sections > 0 && h.sections < d.len() && secs.len() < h.section_count { beyond = true }
+    let last = std.num.max(h.sections.saturating_add(h.section_size.saturating_mul(h.section_count)), h.header_size)
+    for i in 0..secs.len() {
+        let s = secs[i]
+        if s.type == 0 { continue }
+        if s.type == NOBITS { if s.flags & LOADED != 0 && !s.name.starts_with(".tbss") && s.name != ".relro_padding" { p.memory = p.memory.saturating_add(s.size) }; continue }
+        if s.size == 0 { continue }
+        let end = s.at.saturating_add(s.size)
+        if end > d.len() { beyond = true }
+        last = std.num.max(last, end)
+        let kind = kind_of(s, i, secs, h)
+        parts.push(inside.Part { at: s.at, len: s.size, kind, name: s.name.clone() })
+        let here = inside.within(d, s.at, s.size)
+        if s.flags & LOADED == 0 {
+            if kind == .Debug { debug = debug.saturating_add(here) } else if kind == .Names { names = names.saturating_add(here) } else if kind == .Notes { notes = notes.saturating_add(here) }
+        }
+    }
+    for s in segs {
+        if s.in_file == 0 { continue }
+        let end = s.at.saturating_add(s.in_file)
+        if end > d.len() { beyond = true }
+        last = std.num.max(last, end)
+        // Without sections, all that's known is what may run and what may not.
+        if secs.len() == 0 && (s.type == 1 || (h.type == CORE && s.type == 4)) {
+            let skip = if s.at == 0 { std.num.max(h.header_size, h.segments.saturating_add(h.segment_size.saturating_mul(h.segment_count))) } else { 0u64 }
+            if skip >= s.in_file { continue }
+            parts.push(inside.Part { at: s.at.saturating_add(skip), len: s.in_file - skip, kind: if s.flags & 1 != 0 { inside.Kind.Code } else { inside.Kind.Data }, name: "" })
+        }
+    }
+    if secs.len() == 0 {
+        for s in segs { if s.type == 1 && s.in_memory > s.in_file { p.memory = p.memory.saturating_add(s.in_memory - s.in_file) } }
+    }
+    if last < d.len() { parts.push(inside.Part { at: last, len: d.len() - last, kind: .Added, name: "" }) }
+    p.parts = inside.cover(move parts, d)
+
+    let table = secs.find_index() { s => s.type == SYMTAB }
+    p.stripped = table is .None && h.type != CORE
+    p.symbols = symbols(d, h, secs, segs)
+    for n in dyn.needed { p.libraries.push(inside.Library { name: n.clone() }) }
+    let search = if dyn.runpath != "" { dyn.runpath.clone() } else { dyn.rpath.clone() }
+    for f in search.split(":") { if f != "" { p.search.push(f.clone()) } }
+
+    if beyond { p.remarks.push("It's cut short or damaged: parts it lists are outside the file.") }
+    if secs.len() == 0 && h.type != CORE { p.remarks.push("It has no list of sections, so only code and data can be told apart.") }
+    if has(secs, "UPX!") || std.bytes.find(d, 0, std.num.min(d.len(), 1024), b"UPX!") < std.num.min(d.len(), 1024) { p.remarks.push("It's packed with UPX: the real program is compressed, and out of sight.") }
+
+    // An object file still needs its names to be linked.
+    if h.type == PROGRAM || h.type == SHARED {
+        if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug }) }
+        if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names }) }
+        if notes > 0 { p.cuts.push(inside.Cut { what: "Build notes", why: "left by the tools that built it", how: "objcopy -R", saves: notes }) }
+    }
+    p
+}
+
+fn has(secs: Vec<Section>, name: str) -> bool {
+    for s in secs { if s.name == name { return true } }
+    false
+}
+
+fn kind_of(s: Section, i: u64, secs: Vec<Section>, h: Header) -> inside.Kind {
+    let n = s.name
+    let loaded = s.flags & LOADED != 0
+    if n.starts_with(".debug") || n.starts_with(".zdebug") || n.starts_with(".stab") || n == ".gdb_index" || n.starts_with(".gnu_debug") { return .Debug }
+    if s.type == SYMTAB || s.type == 18 { return .Names }
+    if s.type == STRTAB && !loaded {
+        for t in secs { if t.type == SYMTAB && t.link == i { return .Names } }
+        return .Headers
+    }
+    if s.type == NOTE { return .Notes }
+    if s.type == RELA || s.type == REL || s.type == 19 {
+        // Says how to fit debug information together, in an object file.
+        if s.info < secs.len() && secs[s.info].name.starts_with(".debug") { return .Debug }
+        return .Loading
+    }
+    if !loaded { return if h.type == OBJECT && n != ".comment" && !n.starts_with(".annobin") && !n.starts_with(".gnu.build") && !n.starts_with(".llvm") { .Data } else { .Notes } }
+    if s.type == DYNAMIC || s.type == DYNSYM || s.type == STRTAB || s.type == 5 || s.type == 0x6ffffff6 || s.type == 0x6fffffff || s.type == 0x6ffffffe || s.type == 0x6ffffffd { return .Loading }
+    if n == ".interp" || n.starts_with(".got") || n.starts_with(".plt") || n == ".iplt" || n == ".relr.dyn" { return .Loading }
+    if n.starts_with(".eh_frame") || n.starts_with(".gcc_except_table") || n.starts_with(".ARM.ex") || s.type == 0x70000001 { return .Unwinding }
+    if s.flags & RUNS != 0 { return .Code }
+    .Data
+}
+
+/// Every function and named piece of data it has a name for. In a stripped file, also the places and sizes of functions
+/// from the table that's there for undoing them after an error.
+fn symbols(d: [u8], h: Header, secs: Vec<Section>, segs: Vec<Segment>) -> Vec<inside.Symbol> {
+    let named = false
+    let count: u64 = 0
+    for s in secs { if s.type == SYMTAB { named = true }; if s.type == SYMTAB || s.type == DYNSYM { count = count.saturating_add(s.size / 24) } }
+    let out: Vec<inside.Symbol> = Vec.with_capacity(std.num.min(count, d.len() / 24))
+    let each: u64 = if h.wide { 24 } else { 16 }
+    for s in secs {
+        if s.type != SYMTAB && (named || s.type != DYNSYM) { continue }
+        if s.link >= secs.len() { continue }
+        let names = secs[s.link].at
+        let names_end = std.num.min(names.saturating_add(secs[s.link].size), d.len())
+        for i in 0..count_of(d, s.at, each, s.size / each) {
+            let at = s.at + i * each
+            let info = d[at + (if h.wide { 4u64 } else { 12u64 })]
+            let type = info & 15
+            if type != 2 && type != 1 && type != 10 { continue }
+            let size = if h.wide { inside.u64_at(d, at + 16, h.big) } else { inside.u32_at(d, at + 8, h.big) }
+            let home = inside.u16_at(d, at + (if h.wide { 6u64 } else { 14u64 }), h.big)
+            if size == 0 || home == 0 || home >= secs.len() || secs[home].type == NOBITS { continue }
+            if h.type == OBJECT { continue }
+            let addr = if h.wide { inside.u64_at(d, at + 8, h.big) } else { inside.u32_at(d, at + 4, h.big) }
+            if type != 1 && h.machine == 40 { addr = addr & 0xfffffffe }
+            let name_at = names.saturating_add(inside.u32_at(d, at, h.big))
+            out.push(inside.Symbol { addr, size, name_at, name_len: inside.text_end(d, name_at, names_end) - name_at, code: type != 1 })
+        }
+    }
+    // The dynamic names of a file without sections could be counted from its hash table; nobody has needed that yet.
+    if !named { unnamed(d, h, secs, segs, mut out) }
+    inside.tidy(move out)
+}
+
+/// Adds the functions that the unwinding table lists.
+fn unnamed(d: [u8], h: Header, secs: Vec<Section>, segs: Vec<Segment>, mut out: Vec<inside.Symbol>) {
+    for s in secs {
+        if s.name != ".eh_frame" || s.type == NOBITS || h.type == OBJECT { continue }
+        let end = s.at.saturating_add(inside.within(d, s.at, s.size))
+        let at = s.at
+        let shared = d.len() // where the last function's shared entry is
+        let encoding: u64 = 0xff
+        while at < end {
+            let len = inside.u32_at(d, at, h.big)
+            let body = at + 4
+            if len == 0xffffffff { len = inside.u64_at(d, at + 4, h.big); body = at + 12 }
+            if len == 0 || len > end - std.num.min(body, end) { break }
+            let id = inside.u32_at(d, body, h.big)
+            if id != 0 && id <= body {
+                if body - id != shared { shared = body - id; encoding = encoding_at(d, shared, h) }
+                let start = body + 4
+                let width: u64 = match encoding & 7 { 3 => 4, 4 => 8, 0 => if h.wide { 8 } else { 4 }, 2 => 2, _ => 0 }
+                if width == 4 || width == 8 {
+                    let from = if width == 8 { inside.u64_at(d, start, h.big) } else { inside.u32_at(d, start, h.big) }
+                    if width == 4 && encoding & 8 != 0 && from > 0x7fffffff { from += 0xffffffff00000000 }
+                    if encoding & 0x70 == 0x10 { from = from.wrapping_add(s.addr.wrapping_add(start - s.at)) }
+                    let size = if width == 8 { inside.u64_at(d, start + 8, h.big) } else { inside.u32_at(d, start + 4, h.big) }
+                    if !h.wide { from = from & 0xffffffff }
+                    if size > 0 { out.push(inside.Symbol { addr: from, size, name_at: 0, name_len: 0, code: true }) }
+                }
+            }
+            at = body + len
+        }
+    }
+}
+
+/// How the places of functions are written, from the entry they share.
+fn encoding_at(d: [u8], entry: u64, h: Header) -> u64 {
+    let at = entry + 4
+    if inside.u32_at(d, entry, h.big) == 0xffffffff { at += 8 }
+    let version = inside.u8_at(d, at + 4)
+    let letters = at + 5
+    let after = inside.text_end(d, letters, letters + 16)
+    let i = after + 1
+    inside.uleb(d, mut i)
+    inside.uleb(d, mut i)
+    if version == 1 { i += 1 } else { inside.uleb(d, mut i) }
+    if inside.u8_at(d, letters) != 'z' { return 0 }
+    inside.uleb(d, mut i)
+    for l in letters + 1..after {
+        let c = d[l]
+        if c == 'R' { return inside.u8_at(d, i) }
+        if c == 'L' { i += 1 }
+        else if c == 'P' {
+            let e = inside.u8_at(d, i)
+            i += 1 + (match e & 7 { 3 => 4, 4 => 8, 2 => 2, _ => if h.wide { 8u64 } else { 4u64 } })
+        }
+    }
+    0
+}
+
+/// Which system it's for, when something in it says so.
+fn system(d: [u8], h: Header, secs: Vec<Section>, interpreter: str, dyn: Dynamic) -> str {
+    match h.abi { 2 => { return "NetBSD" }, 3 => { return "Linux" }, 6 => { return "Solaris" }, 9 => { return "FreeBSD" }, 12 => { return "OpenBSD" }, _ => {} }
+    if has(secs, ".note.android.ident") || interpreter.starts_with("/system/bin/linker") { return "Android" }
+    if has(secs, ".note.openbsd.ident") { return "OpenBSD" }
+    if has(secs, ".note.netbsd.ident") { return "NetBSD" }
+    if interpreter.contains("ld-linux") || interpreter.contains("ld-musl") || interpreter.contains("/ld64.so") || has(secs, ".modinfo") { return "Linux" }
+    for n in dyn.needed { if n == "libc.so.6" || n.starts_with("ld-linux") || n.starts_with("libc.musl") || n == "libm.so.6" { return "Linux" } }
+    if dyn.soname == "libc.so.6" || dyn.soname.starts_with("ld-linux") { return "Linux" }
+    for s in secs {
+        // A note from the C library: 4 bytes of system, where 0 is Linux.
+        if s.name == ".note.ABI-tag" && s.size >= 32 && inside.fits(d, s.at, 32) { return if inside.u32_at(d, s.at + 16, h.big) == 0 { "Linux" } else { "" } }
+        if s.name == ".note.go.buildid" { return "Linux" }
+    }
+    ""
+}
+
+fn machine(h: Header) -> str {
+    match h.machine {
+        3 => "x86", 62 => "x86-64", 40 => "ARM", 183 => "ARM64", 243 => "RISC-V", 8 => "MIPS", 20 => "PowerPC", 21 => "PowerPC",
+        22 => "IBM Z", 2 => "SPARC", 43 => "SPARC", 258 => "LoongArch", 247 => "BPF", 4 => "68000", 83 => "AVR", 94 => "Xtensa",
+        _ => "processor ${h.machine}",
+    }
+}

@@ -1,0 +1,83 @@
+/// Finds out which libraries a program would get here, the way Linux looks for them.
+namespace inside.libraries
+
+/// The program's libraries, theirs, and so on. Only for a Linux program on Linux.
+pub fn check(path: str, d: [u8], mut p: inside.Program) needs { std.sys.Fs, std.sys.Env } {
+    if p.format != "ELF" || p.libraries.len() == 0 || !(std.os.target() is .Linux) || p.system != "Linux" { return }
+    // For another processor, what's here says nothing about the program.
+    let mine = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("/proc/self/exe")) ?? { return }
+    let native = inside.elf.same_machine(mine.view_of(), d)
+    std.ReadMap.close(move mine) ?? ()
+    if !native { return }
+
+    let list = std.sys.Fs.read("/etc/ld.so.cache") ?? []
+    let known = cached(list)
+    let first = inside.elf.dynamic(d)
+    let done: Set<str> = Set.new()
+    let queue: Vec<(str, Vec<str>)> = [] // a library, and the folders that whoever asks for it says to look in
+    let own = folders(first, path)
+    for l in p.libraries {
+        if done.insert(l.name.clone()) { queue.push((l.name.clone(), own.clone())) }
+    }
+    let direct = queue.len()
+    let extra = (std.sys.Env.var("LD_LIBRARY_PATH") ?? "").split(":")
+    let missing: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < queue.len() && queue.len() < 5000 {
+        let name = queue[at].0.clone()
+        let places: Vec<str> = []
+        if name.contains("/") { places.push(name.clone()) } else {
+            for f in queue[at].1 { places.push("$f/$name") }
+            for f in extra { if f != "" { places.push("$f/$name") } }
+            for f in known.get(name) ?? [] { places.push(f.clone()) }
+            for f in ["/lib64", "/usr/lib64", "/lib", "/usr/lib"] { places.push("$f/$name") }
+        }
+        let found = false
+        for place in places {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(place)) ?? { continue }
+            if inside.elf.same_machine(map.view_of(), d) {
+                found = true
+                let its = inside.elf.dynamic(map.view_of())
+                let its_folders = folders(its, place)
+                // An old way of saying where to look, which also counts for the libraries' own libraries.
+                if first.rpath != "" && first.runpath == "" { for f in own { its_folders.push(f.clone()) } }
+                for n in its.needed { if done.insert(n.clone()) { queue.push((n.clone(), its_folders.clone())) } }
+            }
+            std.ReadMap.close(move map) ?? ()
+            if found { break }
+        }
+        if !found { missing.insert(name) }
+        at += 1
+    }
+    for l in mut p.libraries { l.presence = if missing.contains(l.name) { .Missing } else { .Here } }
+    for i in direct..queue.len() { if missing.contains(queue[i].0) { p.also_missing.push(queue[i].0.clone()) } }
+    p.loaded = queue.len() - missing.len()
+}
+
+/// The folders a program or library says to look in, where `$ORIGIN` is the one it's in itself.
+fn folders(of: inside.elf.Dynamic, path: str) -> Vec<str> {
+    let here = std.path.parent(path) ?? "."
+    if here == "" { here = "." }
+    let list = if of.runpath != "" { of.runpath.clone() } else { of.rpath.clone() }
+    let out: Vec<str> = []
+    for f in list.split(":") {
+        if f != "" { out.push(f.replace("$${ORIGIN}", here).replace("$$ORIGIN", here)) }
+    }
+    out
+}
+
+/// Reads the list that Linux keeps of where every library is.
+pub fn cached(d: [u8]) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let base = std.bytes.find(d, 0, d.len(), b"glibc-ld.so.cache1.1")
+    if base == d.len() { return out }
+    for i in 0..inside.u32_at(d, base + 20, false) {
+        let at = base + 48 + i * 24
+        if !inside.fits(d, at, 24) { break }
+        let name = inside.text_at(d, base + inside.u32_at(d, at + 4, false), d.len())
+        let all = out.get(name) ?? []
+        all.push(inside.text_at(d, base + inside.u32_at(d, at + 8, false), d.len()))
+        out.insert(name, all)
+    }
+    out
+}

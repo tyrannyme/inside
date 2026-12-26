@@ -1,0 +1,138 @@
+/// What the screen and the JSON both show: a program read from a file, and its biggest things.
+namespace inside.summary
+
+/// Code or data that shares the first part of its name, such as a library's.
+pub struct Owner { name: str, size: u64, count: u64 }
+
+/// Turns a file into a program, whichever system it's for.
+pub fn read(path: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { inside.NotAProgram } {
+    let p = if inside.elf.is_elf(d) { inside.elf.read(d)? }
+        else if inside.macho.is_universal(d) { inside.macho.read_universal(d)? }
+        else if inside.macho.is_macho(d) { inside.macho.read(d)? }
+        else if inside.pe.is_pe(d) { inside.pe.read(d)? }
+        else { fail inside.NotAProgram { why: other(d) } }
+    let runs = p.what != "object file" && p.what != "crash dump"
+    inside.contents.look(d, mut p)
+    if !runs { p.cuts.clear() }
+    if runs { empty_space(mut p) }
+    let after = p.total(.Added)
+    if after > 0 {
+        for x in mut p.parts { if x.kind == .Added { x.name = inside.files.added(d, x.at); break } }
+        if p.cuts.len() > 0 { p.remarks.push("strip can cut off what was added to the end, and break it.") }
+    }
+    p.cuts.sort_by() { a, b => b.saves.cmp(a.saves) }
+    inside.libraries.check(path, d, mut p)
+    p
+}
+
+/// What a file is that isn't a program.
+fn other(d: [u8]) -> str {
+    if d.len() == 0 { return "is empty" }
+    let w = inside.u32_at(d, 0, true)
+    if w == 0xcafebabe { return "is a Java class, which inside can't read" }
+    if w == 0x213c6172 { return "is an archive of object files. Take one out with \"ar x\" and look at that" }
+    if w == 0x504b0304 { return "is a ZIP archive, not a program" }
+    if d[0] == '#' && inside.u8_at(d, 1) == '!' {
+        let end = std.num.min(std.bytes.find_byte(d, 0, d.len(), 10u8), 60)
+        return "is a script, run by ${std.text.from_utf8_lossy(d[2..end]).trim()}. Look at that instead"
+    }
+    let some = std.num.min(d.len(), 4096)
+    if std.bytes.find_byte(d, 0, some, 0u8) == some { "is a text file, not a program" } else { "isn't a program for Linux, Windows or a Mac" }
+}
+
+/// Adds the empty space that the system doesn't need, which is what's more than the rounding it asks for.
+fn empty_space(mut p: inside.Program) {
+    let needed: u64 = match p.format { "PE" => 511, "Mach-O" => 16383, _ => 63 }
+    let sum: u64 = 0
+    for x in p.parts { if x.kind == .Padding { sum += x.len.saturating_sub(needed) } }
+    if sum >= 1024 { p.cuts.push(inside.Cut { what: "Empty space", why: "unused, between parts", how: "rebuild", saves: sum }) }
+}
+
+/// The biggest functions, or the biggest named pieces of data, biggest first.
+pub fn biggest(p: inside.Program, code: bool, most: u64) -> Vec<inside.Symbol> {
+    let out: Vec<inside.Symbol> = []
+    let least: u64 = 0
+    for s in p.symbols {
+        if s.code != code || s.size <= least || (!code && s.name_len == 0) { continue }
+        out.push(s)
+        // Sorting now and then is enough to keep the list short.
+        if out.len() >= most * 4 + 64 {
+            out.sort_by() { a, b => b.size.cmp(a.size) }
+            out.truncate(most)
+            least = out[most - 1].size
+        }
+    }
+    out.sort_by() { a, b => if a.size == b.size { a.addr.cmp(b.addr) } else { b.size.cmp(a.size) } }
+    if out.len() > most { out.truncate(most) }
+    out
+}
+
+/// A symbol's name as it is in the file.
+pub fn raw(d: [u8], s: inside.Symbol) -> [u8] { if inside.fits(d, s.name_at, s.name_len) { d[s.name_at..s.name_at + s.name_len] } else { d[0..0] } }
+
+pub fn name_of(d: [u8], s: inside.Symbol) -> str {
+    if s.name_len == 0 { "unnamed, at 0x${inside.screen.hex(s.addr)}" } else { inside.names.readable(raw(d, s)) }
+}
+
+/// Adds up code by where its names say it's from. C has no such thing, but its libraries tend to start every name alike.
+pub fn owners(d: [u8], p: inside.Program) -> Vec<Owner> {
+    let places: Map<u64, u64> = Map.new()
+    let sums: Vec<(u64, u64, u64, u64, bool)> = [] // where the name is, its length, bytes, functions, and whether it's only a start
+    let rest: u64 = 0
+    let rest_count: u64 = 0
+    for s in p.symbols {
+        if !s.code || s.name_len == 0 { continue }
+        let name = raw(d, s)
+        let (from, to) = inside.names.owner(name)
+        let start = false
+        if to <= from {
+            to = first_word(name)
+            from = 0
+            start = true
+        }
+        if to <= from { rest += s.size; rest_count += 1; continue }
+        let part = name[from..to]
+        // `St`, `Ss` and the like all mean `std`.
+        if part.len() == 2 && part[0] == 'S' && !start { part = b"std" }
+        let key = hash(part) ^ (if start { 1u64 } else { 0u64 })
+        if places.lookup(key) is .Some(i) {
+            sums[i].2 += s.size
+            sums[i].3 += 1
+        } else {
+            places.insert(key, sums.len())
+            sums.push((s.name_at + from, to - from, s.size, 1, start))
+        }
+    }
+    let out: Vec<Owner> = []
+    for (at, len, size, count, start) in sums {
+        if start && count < 10 { rest += size; rest_count += count; continue }
+        let name = std.text.from_utf8_lossy(d[at..at + len])
+        out.push(Owner { name: if start { "$name…" } else if len == 2 && name.starts_with("S") { "std" } else { name }, size, count })
+    }
+    out.sort_by() { a, b => b.size.cmp(a.size) }
+    if rest > 0 { out.push(Owner { name: "", size: rest, count: rest_count }) }
+    out
+}
+
+/// Up to and with the first `_` that isn't at the very start, as in `sqlite3_open`.
+fn first_word(name: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < name.len() && name[i] == '_' { i += 1 }
+    if i == name.len() { return 0 }
+    let end = std.bytes.find_byte(name, i, name.len(), '_')
+    if end - i >= 2 && end + 1 < name.len() { end + 1 } else { 0 }
+}
+
+pub fn hash(d: [u8]) -> u64 {
+    let h: u64 = d.len().wrapping_mul(0x9e3779b97f4a7c15)
+    let at: u64 = 0
+    while d.len() - at >= 8 {
+        h = (h ^ std.bytes.load_u64_le(d, at)).wrapping_mul(0xff51afd7ed558ccd)
+        h = h ^ h >> 32
+        at += 8
+    }
+    let last: u64 = 0
+    while at < d.len() { last = last << 8 | d[at].to_u64(); at += 1 }
+    h = (h ^ last).wrapping_mul(0xc4ceb9fe1a85ec53)
+    h ^ h >> 29
+}

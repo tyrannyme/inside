@@ -1,0 +1,80 @@
+/// The same facts for scripts and agents. Sizes are in bytes.
+namespace inside.json
+
+@derive(std.Json) struct PartOut { at: u64, size: u64, kind: str, name: str }
+@derive(std.Json) struct KindOut { kind: str, size: u64, parts: Vec<str> }
+@derive(std.Json) struct NamedOut { name: str, size: u64, address: u64 }
+@derive(std.Json) struct OwnerOut { name: str, size: u64, functions: u64 }
+@derive(std.Json) struct LibraryOut { name: str, optional: bool, found: Option<bool> }
+@derive(std.Json) struct CutOut { what: str, why: str, how: str, saves: u64 }
+
+@derive(std.Json) struct ProgramOut {
+    path: str, size: u64, format: str, system: str, machine: str, what: str, stripped: bool, memory: u64
+    kinds: Vec<KindOut>, parts: Vec<PartOut>, function_count: u64, functions: Vec<NamedOut>, data: Vec<NamedOut>, code_from: Vec<OwnerOut>
+    libraries: Vec<LibraryOut>, also_missing: Vec<str>, loaded: u64, could_go: Vec<CutOut>, remarks: Vec<str>
+}
+
+@derive(std.Json) struct ChangeOut { name: str, before: Option<u64>, after: Option<u64>, change: i64 }
+
+@derive(std.Json) struct SideOut { path: str, size: u64, kinds: Vec<KindOut> }
+
+@derive(std.Json) struct TwoOut {
+    before: SideOut, after: SideOut, change: i64, functions_compared: bool
+    functions: Vec<ChangeOut>, data: Vec<ChangeOut>, code_from: Vec<ChangeOut>, parts: Vec<ChangeOut>, loads_more: Vec<str>, loads_less: Vec<str>
+}
+
+/// How many functions go in without `--all`.
+const MOST: u64 = 100
+
+fn word(k: inside.Kind) -> str {
+    match k {
+        .Code => "code", .Data => "data", .Embedded => "embedded", .Resources => "resources", .Loading => "loading", .Unwinding => "unwinding", .Names => "names", .Debug => "debug",
+        .Notes => "notes", .Headers => "headers", .Signature => "signature", .Added => "added", .Padding => "padding", .Unknown => "unexplained",
+    }
+}
+
+fn kinds_of(p: inside.Program) -> Vec<KindOut> {
+    [KindOut { kind: word(k), size: p.total(k), parts: inside.screen.technical(p, k) } for k in inside.screen.kinds() if p.total(k) > 0]
+}
+
+pub fn one(path: str, d: [u8], p: inside.Program, all: bool) -> str {
+    let count: u64 = 0
+    for s in p.symbols { if s.code { count += 1 } }
+    let most = if all { p.symbols.len() + 1 } else { MOST }
+    let out = ProgramOut {
+        path: path.clone(), size: p.size, format: p.format.clone(), system: p.system.clone(), machine: p.machine.clone(), what: p.what.clone(), stripped: p.stripped, memory: p.memory
+        kinds: kinds_of(p)
+        parts: [PartOut { at: x.at, size: x.len, kind: word(x.kind), name: x.name.clone() } for x in p.parts]
+        function_count: count
+        functions: named(d, inside.summary.biggest(p, true, most))
+        data: named(d, inside.summary.biggest(p, false, most))
+        code_from: [OwnerOut { name: o.name.clone(), size: o.size, functions: o.count } for o in inside.summary.owners(d, p)]
+        libraries: [LibraryOut { name: l.name.clone(), optional: l.optional, found: found(l.presence) } for l in p.libraries]
+        also_missing: p.also_missing.clone(), loaded: p.loaded
+        could_go: [CutOut { what: c.what.clone(), why: c.why.clone(), how: c.how.clone(), saves: c.saves } for c in p.cuts]
+        remarks: p.remarks.clone()
+    }
+    "${std.json.encode(out)}\n"
+}
+
+fn found(p: inside.Presence) -> Option<bool> { match p { .Here => .Some(true), .Missing => .Some(false), .Unchecked => .None } }
+
+fn named(d: [u8], all: Vec<inside.Symbol>) -> Vec<NamedOut> {
+    [NamedOut { name: if s.name_len == 0 { "" } else { inside.summary.name_of(d, s) }, size: s.size, address: s.addr } for s in all]
+}
+
+pub fn two(from: str, p: inside.Program, to: str, q: inside.Program, c: inside.compare.Comparison, all: bool) -> str {
+    let out = TwoOut {
+        before: SideOut { path: from.clone(), size: p.size, kinds: kinds_of(p) }, after: SideOut { path: to.clone(), size: q.size, kinds: kinds_of(q) }
+        change: q.size.to_i64() - p.size.to_i64(), functions_compared: c.blind == ""
+        functions: changes(c.things, true, all), data: changes(c.things, false, all), code_from: changes(c.owners, true, true), parts: changes(c.parts, true, true)
+        loads_more: c.loads_more.clone(), loads_less: c.loads_less.clone()
+    }
+    "${std.json.encode(out)}\n"
+}
+
+fn changes(of: Vec<inside.compare.Change>, code: bool, all: bool) -> Vec<ChangeOut> {
+    let out: Vec<ChangeOut> = []
+    for c in of { if c.code == code && (all || out.len() < MOST) { out.push(ChangeOut { name: c.name.clone(), before: c.before, after: c.after, change: c.by() }) } }
+    out
+}

@@ -1,0 +1,164 @@
+/// Looks through a program's data for whole files, for the same bytes stored twice, and for long runs of zeros.
+namespace inside.contents
+
+/// A place worth a closer look, and whether that's for the start of a file or for a copy.
+@derive(Copy) struct Mark { at: u64, file: bool }
+
+/// A stretch of data, and what was found in it.
+struct Look { marks: Vec<Mark>, zeros: u64 }
+
+@derive(Copy) struct Range { from: u64, to: u64 }
+
+/// Copies shorter than this are left alone: small tables and texts are often alike by chance.
+const LEAST_COPY: u64 = 1024
+const LEAST_ZEROS: u64 = 4096
+/// How much one core looks through at a time.
+const CHUNK: u64 = 4194304
+
+/// Names the files packed inside, and adds copies and zeros to what could go.
+pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
+    let ranges: Vec<Range> = []
+    let sum: u64 = 0
+    for x in p.parts {
+        let data = x.kind == .Data || x.kind == .Resources || x.kind == .Added || x.kind == .Unknown
+        if !data || x.len < 64 { continue }
+        sum += x.len
+        let from = x.at
+        while from < x.at + x.len {
+            let to = std.num.min(from + CHUNK, x.at + x.len)
+            ranges.push(Range { from, to })
+            from = to
+        }
+    }
+    if sum == 0 { return }
+    let found: Vec<Look> = if sum > CHUNK { std.tasks.par_map_dynamic(ranges, 1) { r => look_in(d, r) } } else { ranges.map() { r => look_in(d, r) } }
+    let zeros: u64 = 0
+    let files: Vec<inside.Part> = []
+    let end: u64 = 0
+    let no_zip = false // looking for the end of one takes a while, so only once in vain
+    for l in found {
+        zeros += l.zeros
+        for m in l.marks {
+            if !m.file || m.at < end { continue }
+            if no_zip && d[m.at] == 'P' { continue }
+            let (len, name) = inside.files.known(d, m.at)
+            if len == 0 && d[m.at] == 'P' { no_zip = true }
+            if len < 32 || !inside.fits(d, m.at, len) { continue }
+            files.push(inside.Part { at: m.at, len, kind: .Embedded, name })
+            end = m.at + len
+        }
+    }
+    let copied = copies(d, found, ranges, sum)
+    if files.len() > 0 { p.parts = place(p.parts, files) }
+    if copied >= LEAST_COPY { p.cuts.push(inside.Cut { what: "Repeated data", why: "the same bytes, stored more than once", how: "rebuild", saves: copied }) }
+    if zeros >= LEAST_ZEROS { p.cuts.push(inside.Cut { what: "Runs of zeros", why: "empty tables, stored in full", how: "rebuild", saves: zeros }) }
+}
+
+/// Cuts files out of the parts they are in. A file that isn't inside one part is left alone.
+fn place(parts: Vec<inside.Part>, files: Vec<inside.Part>) -> Vec<inside.Part> {
+    let out: Vec<inside.Part> = []
+    let i: u64 = 0
+    for p in parts {
+        let at = p.at
+        let end = p.at + p.len
+        while i < files.len() && files[i].at < end {
+            let f = files[i]
+            if f.at >= at && f.at + f.len <= end {
+                if f.at > at { out.push(inside.Part { at, len: f.at - at, kind: p.kind, name: p.name.clone() }) }
+                out.push(f.clone())
+                at = f.at + f.len
+            }
+            i += 1
+        }
+        if at < end { out.push(inside.Part { at, len: end - at, kind: p.kind, name: p.name.clone() }) }
+    }
+    out
+}
+
+@inline fn is(v: simd<u8, 32>, b: u8) -> simd<bool, 32> { v == std.simd.u8x32.splat(b) }
+
+/// Goes through a stretch 32 bytes at a time.
+fn look_in(d: [u8], r: Range) -> Look {
+    let marks: Vec<Mark> = []
+    let zeros: u64 = 0
+    let run: u64 = 0
+    let at = r.from
+    let one = std.simd.u8x32.splat(1u8)
+    let low = std.simd.u8x32.splat(127u8)
+    // The last bytes of the file are left out, so that reading a little ahead stays inside it.
+    let to = std.num.min(r.to, d.len().saturating_sub(35))
+    while at + 32 <= to {
+        let a = std.simd.u8x32.load_slice(d, at)
+        let b = std.simd.u8x32.load_slice(d, at + 1)
+        if std.simd.boolx32.bitmask(is(a | b, 0u8)) == 0xffffffffu32 {
+            run += 32
+            at += 32
+            continue
+        }
+        if run >= LEAST_ZEROS { zeros += run }
+        run = 0
+        // The first two bytes of the kinds of file it knows.
+        let starts = (is(a, 0x89u8) & is(b, 'P')) | (is(a, 0xffu8) & is(b, 0xd8u8)) | (is(a, 'G') & is(b, 'I')) | (is(a, 'R') & is(b, 'I'))
+            | (is(a, 'w') & is(b, 'O')) | (is(a, 'O') & (is(b, 'T') | is(b, 'g'))) | (is(a, 0u8) & (is(b, 1u8) | is(b, 'a')))
+            | (is(a, 'S') & is(b, 'Q')) | (is(a, 0x28u8) & is(b, 0xb5u8)) | (is(a, 'P') & is(b, 'K')) | (is(a, 0x7fu8) & is(b, 'E'))
+        let bits = std.simd.boolx32.bitmask(starts)
+        while bits != 0 {
+            let i = at + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            if inside.files.starts(d, i) { marks.push(Mark { at: i, file: true }) }
+        }
+        // About one place in 128, picked by the bytes there: the same bytes get picked again wherever they are.
+        let c = std.simd.u8x32.load_slice(d, at + 2)
+        let mixed = std.simd.u8x32.wrapping_add(std.simd.u8x32.wrapping_add(a, b), std.simd.u8x32.wrapping_add(std.simd.u8x32.wrapping_add(c, c), one))
+        let picked = std.simd.boolx32.bitmask(is(mixed & low, 0u8))
+        while picked != 0 {
+            marks.push(Mark { at: at + picked.trailing_zeros().to_u64(), file: false })
+            picked = picked & (picked - 1)
+        }
+        at += 32
+    }
+    if run >= LEAST_ZEROS { zeros += run }
+    Look { marks, zeros }
+}
+
+/// How many bytes are a copy of bytes that came before, each counted once.
+fn copies(d: [u8], found: Vec<Look>, ranges: Vec<Range>, sum: u64) -> u64 {
+    let bits: u64 = 10
+    while (1u64 << bits) < sum / 48 { bits += 1 }
+    let seen: Vec<u64> = Vec.filled(1u64 << bits, 0u64) // a place in the file plus 1
+    let total: u64 = 0
+    let done: u64 = 0
+    for i in 0..found.len() {
+        let limit = ranges[i].to
+        for m in found[i].marks {
+            if m.file || m.at < done || m.at + 16 > d.len() { continue }
+            let head = std.bytes.load_u64_le(d, m.at)
+            let slot = (head ^ std.bytes.load_u64_le(d, m.at + 8).wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xff51afd7ed558ccd) >> (64 - bits)
+            let before = seen[slot]
+            if before == 0 || std.bytes.load_u64_le(d, before - 1) != head {
+                seen[slot] = m.at + 1
+                continue
+            }
+            let from = before - 1
+            // The same thing again right after itself is a pattern, not a copy.
+            if m.at - from < LEAST_COPY { seen[slot] = m.at + 1; continue }
+            let back: u64 = 0
+            while m.at - back > std.num.max(done, ranges[i].from) && from > back && d[m.at - back - 1] == d[from - back - 1] { back += 1 }
+            let on = std.bytes.common_prefix_len(d[m.at..limit], d[from..m.at - back])
+            if back + on >= LEAST_COPY && !is_pattern(d[m.at..m.at + on]) {
+                total += back + on
+                done = m.at + on
+            }
+        }
+    }
+    total
+}
+
+/// Whether it's one short thing over and over, such as a table where every row is alike.
+fn is_pattern(d: [u8]) -> bool {
+    let n = std.num.min(d.len(), 512)
+    for step in [1u64, 2u64, 4u64, 8u64, 12u64, 16u64, 24u64, 32u64, 48u64, 64u64] {
+        if n > step * 2 && d[0..n - step] == d[step..n] { return true }
+    }
+    false
+}

@@ -1,0 +1,232 @@
+/// Reads programs for Windows.
+namespace inside.pe
+
+@derive(Copy) struct Section { addr: u64, in_memory: u64, at: u64, size: u64, flags: u64 }
+
+/// Where the header starts that comes after the one for DOS, if this is a Windows program.
+fn start(d: [u8]) -> Option<u64> {
+    if d.len() < 64 || d[0] != 'M' || d[1] != 'Z' { return .None }
+    let at = inside.u32_at(d, 60, false)
+    if inside.fits(d, at, 24) && inside.u32_at(d, at, false) == 0x4550 { .Some(at) } else { .None }
+}
+
+pub fn is_pe(d: [u8]) -> bool { d.len() >= 2 && d[0] == 'M' && d[1] == 'Z' }
+
+/// Where in the file the byte is that will be at `addr` in memory, or the file's end.
+fn place(d: [u8], secs: Vec<Section>, addr: u64) -> u64 {
+    for s in secs { if addr >= s.addr && addr - s.addr < s.size { return std.num.min(s.at + (addr - s.addr), d.len()) } }
+    d.len()
+}
+
+pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
+    let pe = start(d) ?? {
+        fail inside.NotAProgram { why: if d.len() < 64 || inside.u32_at(d, 60, false) >= d.len() { "is a Windows or DOS program that was cut short" } else { "is a program for DOS or old Windows, which inside can't read" } }
+    }
+    let count = inside.u16_at(d, pe + 6, false)
+    let old_names = inside.u32_at(d, pe + 12, false)
+    let old_count = inside.u32_at(d, pe + 16, false)
+    let opt = pe + 24
+    let opt_size = inside.u16_at(d, pe + 20, false)
+    let traits = inside.u16_at(d, pe + 22, false)
+    let wide = inside.u16_at(d, opt, false) == 0x20b
+    let machine = inside.u16_at(d, pe + 4, false)
+    let p = inside.Program { size: d.len(), format: "PE", system: "Windows", what: "program", machine: match machine {
+        0x8664 => "x86-64, 64-bit", 0x14c => "x86, 32-bit", 0xaa64 => "ARM64, 64-bit", 0x1c4 => "ARM, 32-bit", _ => "processor $machine",
+    } }
+    let subsystem = inside.u16_at(d, opt + 68, false)
+    p.what = if traits & 0x2000 != 0 { "library" } else if subsystem == 1 { "driver" } else if subsystem >= 10 && subsystem <= 13 { "program" } else if subsystem == 3 { "command-line program" } else { "program" }
+    if subsystem >= 10 && subsystem <= 13 { p.system = "UEFI" }
+
+    let table = opt + opt_size
+    let headers = inside.u32_at(d, opt + 60, false)
+    let secs: Vec<Section> = []
+    let parts: Vec<inside.Part> = [inside.Part { at: 0, len: std.num.min(table + count * 40, d.len()), kind: .Headers, name: "headers" }]
+    let last = std.num.max(headers, table + count * 40)
+    let beyond = !inside.fits(d, table, count * 40)
+    let debug: u64 = 0
+    let slack: u64 = 0
+    let texts = old_names + old_count * 18
+    for i in 0..count {
+        let at = table + i * 40
+        if !inside.fits(d, at, 40) { break }
+        let s = Section { in_memory: inside.u32_at(d, at + 8, false), addr: inside.u32_at(d, at + 12, false), size: inside.u32_at(d, at + 16, false), at: inside.u32_at(d, at + 20, false), flags: inside.u32_at(d, at + 36, false) }
+        secs.push(s)
+        let name = inside.text_at(d, at, at + 8)
+        // A longer name is written as its place among the old names' texts.
+        if name.starts_with("/") && old_names > 0 {
+            let to = std.num.parse_u64(name[1..name.len()]) ?? { continue }
+            name = inside.text_at(d, texts.saturating_add(to), d.len())
+        }
+        if s.in_memory > s.size { p.memory += s.in_memory - s.size }
+        if s.size == 0 || s.at == 0 { continue }
+        let end = s.at + s.size
+        if end > d.len() { beyond = true }
+        last = std.num.max(last, end)
+        // The rest of a section is there to make its size a round number, if it's empty.
+        let used = if s.in_memory > 0 && s.in_memory < s.size { s.in_memory } else { s.size }
+        let from = std.num.min(s.at + used, d.len())
+        let to = std.num.min(end, d.len())
+        if from < to && !inside.is_blank(d[from..to]) { used = s.size }
+        let kind = kind_of(name, s.flags)
+        if kind == .Debug { debug += inside.within(d, s.at, used) }
+        parts.push(inside.Part { at: s.at, len: used, kind, name })
+    }
+
+    // What the header points to, wherever it is.
+    let table_at = opt + (if wide { 112u64 } else { 96u64 })
+    let tables = std.num.min(inside.u32_at(d, table_at - 4, false), 16)
+    let signed: u64 = 0
+    if tables > 4 {
+        let at = inside.u32_at(d, table_at + 32, false)
+        signed = inside.within(d, at, inside.u32_at(d, table_at + 36, false))
+        if signed > 0 { parts.push(inside.Part { at, len: signed, kind: .Signature, name: "certificates" }) }
+    }
+    let names: u64 = 0
+    if old_names > 0 && old_names < d.len() && (old_count > 0 || inside.u32_at(d, texts, false) > 4) {
+        names = inside.within(d, old_names, old_count * 18 + std.num.max(inside.u32_at(d, texts, false), 4))
+        parts.push(inside.Part { at: old_names, len: names, kind: .Names, name: "COFF symbols" })
+        last = std.num.max(last, old_names + names)
+    }
+    let all = inside.cover(move parts, d)
+    for x in mut all { if x.kind == .Unknown && x.at >= last { x.kind = .Added } }
+    for (i, label, kind) in [(0u64, "exports", inside.Kind.Loading), (1u64, "imports", inside.Kind.Loading), (12u64, "import addresses", inside.Kind.Loading), (13u64, "delayed imports", inside.Kind.Loading), (6u64, "debug directory", inside.Kind.Notes)] {
+        if i >= tables { continue }
+        let at = place(d, secs, inside.u32_at(d, table_at + i * 8, false))
+        let len = inside.within(d, at, inside.u32_at(d, table_at + i * 8 + 4, false))
+        inside.carve(mut all, at, len, .Data, kind, label.clone())
+    }
+    p.parts = all
+
+    if tables > 1 { libraries(d, secs, inside.u32_at(d, table_at + 8, false), 20, 12, false, mut p) }
+    if tables > 13 { libraries(d, secs, inside.u32_at(d, table_at + 13 * 8, false), 32, 4, true, mut p) }
+
+    let found: Vec<inside.Symbol> = []
+    let named = old_symbols(d, secs, old_names, old_count, mut found)
+    if tables > 0 { exports(d, secs, inside.u32_at(d, table_at, false), inside.u32_at(d, table_at + 4, false), mut found) }
+    if tables > 3 { unwinding(d, secs, inside.u32_at(d, table_at + 24, false), inside.u32_at(d, table_at + 28, false), machine, mut found) }
+    p.symbols = sized(move found, secs)
+    p.stripped = !named
+
+    if beyond { p.remarks.push("It's cut short or damaged: parts it lists are outside the file.") }
+    for x in p.parts { if x.name.starts_with("UPX") { p.remarks.push("It's packed with UPX: the real program is compressed, and out of sight."); break } }
+    if tables > 14 && inside.u32_at(d, table_at + 14 * 8 + 4, false) > 0 { p.remarks.push("It's written for .NET: its code is in the data here, and runs in .NET.") }
+    if tables > 6 { separate_debug(d, secs, inside.u32_at(d, table_at + 48, false), inside.u32_at(d, table_at + 52, false), mut p) }
+    if signed > 0 { p.remarks.push("It's signed: any change to the file breaks its signature.") }
+    if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug }) }
+    if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names }) }
+    p
+}
+
+fn kind_of(name: str, flags: u64) -> inside.Kind {
+    if name.starts_with(".debug") || name.starts_with(".zdebug") || name.starts_with(".stab") { return .Debug }
+    if name == ".rsrc" { return .Resources }
+    if name == ".pdata" || name == ".xdata" || name.starts_with(".eh_fr") { return .Unwinding }
+    if name == ".reloc" || name == ".idata" || name == ".edata" || name == ".didat" { return .Loading }
+    if name == ".buildid" { return .Notes }
+    if flags & 0x20 != 0 || flags & 0x20000000 != 0 { .Code } else { .Data }
+}
+
+/// Reads the libraries in a table with `each` bytes for a library, and the place of its name `name` bytes in.
+fn libraries(d: [u8], secs: Vec<Section>, addr: u64, each: u64, name: u64, late: bool, mut p: inside.Program) {
+    if addr == 0 { return }
+    let at = place(d, secs, addr)
+    while inside.fits(d, at, each) && p.libraries.len() < 4096 {
+        let n = inside.u32_at(d, at + name, false)
+        if n == 0 { break }
+        let text = inside.text_at(d, place(d, secs, n), d.len())
+        if text != "" { p.libraries.push(inside.Library { name: text, optional: late }) }
+        at += each
+    }
+}
+
+/// Names that MinGW and others leave, in the way object files have them. They come without sizes.
+fn old_symbols(d: [u8], secs: Vec<Section>, table: u64, count: u64, mut out: Vec<inside.Symbol>) -> bool {
+    if table == 0 || table >= d.len() { return false }
+    let texts = table + count * 18
+    let i: u64 = 0
+    let any = false
+    while i < count && inside.fits(d, table + i * 18, 18) {
+        let at = table + i * 18
+        i += 1 + inside.u8_at(d, at + 17)
+        let home = inside.u16_at(d, at + 12, false)
+        let class = d[at + 16]
+        if home == 0 || home > secs.len() || (class != 2 && class != 3) { continue }
+        let name_at = at
+        let end = at + 8
+        if inside.u32_at(d, at, false) == 0 { name_at = texts.saturating_add(inside.u32_at(d, at + 4, false)); end = d.len() }
+        let len = inside.text_end(d, name_at, end) - name_at
+        // `.text` and such are sections, not names of anything in them.
+        if len == 0 || d[std.num.min(name_at, d.len() - 1)] == '.' { continue }
+        any = true
+        out.push(inside.Symbol { addr: secs[home - 1].addr + inside.u32_at(d, at + 8, false), size: 0, name_at, name_len: len, code: secs[home - 1].flags & 0x20000000 != 0 })
+    }
+    any
+}
+
+fn exports(d: [u8], secs: Vec<Section>, addr: u64, size: u64, mut out: Vec<inside.Symbol>) {
+    if addr == 0 { return }
+    let at = place(d, secs, addr)
+    let count = inside.u32_at(d, at + 24, false)
+    let places = place(d, secs, inside.u32_at(d, at + 28, false))
+    let names = place(d, secs, inside.u32_at(d, at + 32, false))
+    let order = place(d, secs, inside.u32_at(d, at + 36, false))
+    for i in 0..count {
+        if !inside.fits(d, names, i * 4 + 4) || !inside.fits(d, order, i * 2 + 2) { break }
+        let to = inside.u32_at(d, places + inside.u16_at(d, order + i * 2, false) * 4, false)
+        if to == 0 || (to >= addr && to - addr < size) { continue } // passed on to another library
+        let name_at = place(d, secs, inside.u32_at(d, names + i * 4, false))
+        out.push(inside.Symbol { addr: to, size: 0, name_at, name_len: inside.text_end(d, name_at, d.len()) - name_at, code: runs(secs, to) })
+    }
+}
+
+fn runs(secs: Vec<Section>, addr: u64) -> bool {
+    for s in secs { if addr >= s.addr && addr - s.addr < s.size { return s.flags & 0x20000000 != 0 } }
+    false
+}
+
+/// Every function has an entry here for undoing it after an error, with its size but without its name.
+fn unwinding(d: [u8], secs: Vec<Section>, addr: u64, size: u64, machine: u64, mut out: Vec<inside.Symbol>) {
+    let at = place(d, secs, addr)
+    let each: u64 = if machine == 0x8664 { 12 } else if machine == 0xaa64 { 8 } else { return }
+    for i in 0..inside.within(d, at, size) / each {
+        let from = inside.u32_at(d, at + i * each, false)
+        let word = inside.u32_at(d, at + i * each + 4, false)
+        let len = if machine == 0x8664 { word.saturating_sub(from) }
+            else if word & 3 != 0 { (word >> 2 & 0x7ff) * 4 }
+            else { (inside.u32_at(d, place(d, secs, word), false) & 0x3ffff) * 4 }
+        if from > 0 && len > 0 { out.push(inside.Symbol { addr: from, size: len, name_at: 0, name_len: 0, code: true }) }
+    }
+}
+
+/// Puts the names and the sizes of functions together. What has no size ends where the next begins.
+fn sized(move all: Vec<inside.Symbol>, secs: Vec<Section>) -> Vec<inside.Symbol> {
+    let known: Map<u64, u64> = Map.new()
+    for s in all { if s.size > 0 { known.insert(s.addr, s.size) } }
+    let out = inside.tidy(move all)
+    let end: u64 = 0
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        let s = out[i]
+        let home = s.addr
+        for x in secs { if s.addr >= x.addr && s.addr - x.addr < x.size { home = x.addr + std.num.min(x.size, if x.in_memory > 0 { x.in_memory } else { x.size }) } }
+        let next = if i + 1 < out.len() { std.num.min(end, home) } else { home }
+        if s.size == 0 { out[i].size = known.get(s.addr) ?? next.saturating_sub(s.addr) }
+        end = s.addr
+    }
+    out
+}
+
+/// Microsoft's tools keep names and debug information in a file of their own, and note which.
+fn separate_debug(d: [u8], secs: Vec<Section>, addr: u64, size: u64, mut p: inside.Program) {
+    let at = place(d, secs, addr)
+    for i in 0..inside.within(d, at, size) / 28 {
+        if inside.u32_at(d, at + i * 28 + 12, false) != 2 { continue }
+        let info = inside.u32_at(d, at + i * 28 + 24, false)
+        if inside.u32_at(d, info, false) != 0x53445352 { continue }
+        let path = inside.text_at(d, info + 24, d.len()).replace("\\", "/")
+        let parts = path.split("/")
+        if path != "" { p.remarks.push("Its names and debug information are in a separate file, ${parts[parts.len() - 1]}.") }
+        return
+    }
+}

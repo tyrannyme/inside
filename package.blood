@@ -1,0 +1,6 @@
+Package {
+    name: "inside"
+    version: "0.1.0"
+    entry: "inside.main"
+    ffi: Ffi {}
+}

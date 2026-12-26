@@ -1,0 +1,87 @@
+/// inside: see what's inside a program, and what could go.
+///
+/// It reads programs and libraries for Linux, Windows and Macs. It never runs or changes them.
+namespace inside
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = "inside: see what's inside a program, and what could go
+
+  inside program         where its size goes, what it loads, what could go
+  inside old new         what grew, shrank and is new between two builds
+  inside --all program   every function, not only the biggest
+  inside --json program  the same for scripts, for one program or two
+
+Reads programs and libraries for Linux, Windows and Macs, and never changes them.
+A KB is 1000 bytes.
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        try { run()? } catch {
+            // Whoever was reading has enough, as with `inside program | head`.
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("inside: can't use \"$path\": ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let json = false
+    let all = false
+    let options = true
+    for a in std.os.args() {
+        if !options || !a.starts_with("-") { paths.push(a.clone()) }
+        else if a == "--" { options = false }
+        else if a == "--json" { json = true }
+        else if a == "--all" { all = true }
+        else if a == "--help" || a == "-h" { std.sys.Stdio.write_out(USAGE)?; return 0 }
+        else if a == "--version" { std.sys.Stdio.write_out("inside $VERSION\n")?; return 0 }
+        else {
+            std.sys.Stdio.eprintln("inside: there's no option $a\n\n$USAGE")
+            return 2
+        }
+    }
+    if paths.len() == 0 || paths.len() > 2 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let look = look()
+    let out = ""
+    let first = open(paths[0])?
+    defer std.ReadMap.close(move first) ?? ()
+    let a = try { summary.read(paths[0], first.view_of())? } catch { NotAProgram { why } => { return refuse(paths[0], why) } }
+    if paths.len() == 1 {
+        out = if json { inside.json.one(paths[0], first.view_of(), a, all) } else { inside.screen.show(paths[0], first.view_of(), a, look, all) }
+    } else {
+        let second = open(paths[1])?
+        defer std.ReadMap.close(move second) ?? ()
+        let b = try { summary.read(paths[1], second.view_of())? } catch { NotAProgram { why } => { return refuse(paths[1], why) } }
+        let c = inside.compare.between(first.view_of(), a, second.view_of(), b)
+        out = if json { inside.json.two(paths[0], a, paths[1], b, c, all) } else { inside.compare.show(paths[0], a, paths[1], b, c, look, all) }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn refuse(path: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("inside: $path $why.")
+    1
+}
+
+/// Opens a file as if it were memory, so only the parts that get looked at are read from the disk.
+fn open(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let of = std.path.OsPath.from_str(path)
+    if std.sys.Fs.stat_follow_os(of)?.kind == std.sys.FileKind.Dir { fail std.sys.IoError { kind: .IsDir, path: path.clone() } }
+    std.sys.Fs.mmap_ro_os(of)?
+}
+
+fn look() -> inside.screen.Look needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(1) { return inside.screen.Look {} }
+    let wide = try { std.os.term_winsize(1)?.cols.to_u64() } catch { std.os.Errno { .. } => 80 }
+    inside.screen.Look { width: std.num.clamp(if wide == 0 { 80 } else { wide }, 60, 100), color: std.sys.Env.var("NO_COLOR") is .None && std.sys.Env.var("TERM") != .Some("dumb") }
+}

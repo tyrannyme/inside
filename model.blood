@@ -1,0 +1,186 @@
+/// What every kind of program file is turned into, whatever system it's for.
+namespace inside
+
+/// What a part of the file is for.
+@derive(Copy, Eq)
+pub enum Kind { Code, Data, Embedded, Resources, Loading, Unwinding, Names, Debug, Notes, Headers, Signature, Added, Padding, Unknown }
+
+/// A stretch of the file. A program's parts never overlap, and together they are the whole file.
+pub struct Part { at: u64, len: u64, kind: Kind, name: str }
+
+/// A function, or a named piece of data. Its name stays in the file, at `name_at`; without one, `name_len` is 0.
+@derive(Copy)
+pub struct Symbol { addr: u64, size: u64, name_at: u64, name_len: u64, code: bool }
+
+@derive(Copy, Eq)
+pub enum Presence { Here, Missing, Unchecked }
+
+/// A library it asks for when it starts.
+pub struct Library { name: str, optional: bool = false, presence: Presence = .Unchecked }
+
+/// Something it would run without, and how to take it out.
+pub struct Cut { what: str, why: str, how: str, saves: u64 }
+
+pub struct Program {
+    size: u64
+    format: str
+    system: str
+    machine: str
+    /// "program", "library", ...
+    what: str
+    parts: Vec<Part> = []
+    /// Sorted by address, one for each address.
+    symbols: Vec<Symbol> = []
+    /// Whether the names of its functions were taken out.
+    stripped: bool = false
+    libraries: Vec<Library> = []
+    /// Libraries that its libraries ask for, and can't be found.
+    also_missing: Vec<str> = []
+    /// All libraries that get loaded, theirs included. 0 if that wasn't checked.
+    loaded: u64 = 0
+    /// Folders the program itself says to look for libraries in.
+    search: Vec<str> = []
+    /// Memory it sets aside when it starts, which takes no space in the file.
+    memory: u64 = 0
+    cuts: Vec<Cut> = []
+    /// What the person should know, a sentence each.
+    remarks: Vec<str> = []
+}
+
+/// The file isn't a program this can read. `why` finishes the sentence "x: ...".
+pub struct NotAProgram { why: str }
+
+pub fn Program.total(p: Program, kind: Kind) -> u64 {
+    let sum: u64 = 0
+    for x in p.parts { if x.kind == kind { sum += x.len } }
+    sum
+}
+
+// ---- reading numbers ----
+
+/// Numbers outside the file read as 0, so a broken file can't stop the reading.
+@inline pub fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+
+@inline pub fn u16_at(d: [u8], at: u64, big: bool) -> u64 {
+    if !fits(d, at, 2) { return 0 }
+    if big { std.bytes.load_u16_be(d, at).to_u64() } else { std.bytes.load_u16_le(d, at).to_u64() }
+}
+
+@inline pub fn u32_at(d: [u8], at: u64, big: bool) -> u64 {
+    if !fits(d, at, 4) { return 0 }
+    if big { std.bytes.load_u32_be(d, at).to_u64() } else { std.bytes.load_u32_le(d, at).to_u64() }
+}
+
+@inline pub fn u64_at(d: [u8], at: u64, big: bool) -> u64 {
+    if !fits(d, at, 8) { return 0 }
+    if big { std.bytes.load_u64_be(d, at) } else { std.bytes.load_u64_le(d, at) }
+}
+
+/// Whether `len` bytes from `at` are all in the file.
+@inline pub fn fits(d: [u8], at: u64, len: u64) -> bool { at <= d.len() && len <= d.len() - at }
+
+/// How many of `len` bytes from `at` are in the file.
+pub fn within(d: [u8], at: u64, len: u64) -> u64 { if at >= d.len() { 0 } else { std.num.min(len, d.len() - at) } }
+
+/// Where the text that starts at `at` ends, no later than `limit`.
+pub fn text_end(d: [u8], at: u64, limit: u64) -> u64 {
+    let to = std.num.min(limit, d.len())
+    if at >= to { at } else { std.bytes.find_byte(d, at, to, 0u8) }
+}
+
+/// The text that starts at `at` and ends with a 0.
+pub fn text_at(d: [u8], at: u64, limit: u64) -> str {
+    let end = text_end(d, at, limit)
+    if end <= at { "" } else { std.text.from_utf8_lossy(d[at..end]) }
+}
+
+/// A number written in as many bytes as it needs, 7 bits in each. Moves `at` past it.
+pub fn uleb(d: [u8], mut at: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < d.len() {
+        let b = d[at].to_u64()
+        at += 1
+        if shift < 63 { value = value | ((b & 127) << shift) }
+        shift += 7
+        if b < 128 { break }
+    }
+    value
+}
+
+// ---- counting every byte once ----
+
+/// Puts parts in order, cuts off what overlaps or lies outside the file, and names what's between them.
+pub fn cover(move found: Vec<Part>, d: [u8]) -> Vec<Part> {
+    found.sort_by() { a, b => if a.at == b.at { b.len.cmp(a.len) } else { a.at.cmp(b.at) } }
+    let out: Vec<Part> = []
+    let at: u64 = 0
+    for p in move found {
+        let end = p.at.saturating_add(p.len)
+        if end > d.len() { end = d.len() }
+        if end <= at || p.at >= d.len() { continue }
+        if p.at > at { between(mut out, at, p.at, d) }
+        let start = std.num.max(at, p.at)
+        out.push(Part { at: start, len: end - start, kind: p.kind, name: p.name.clone() })
+        at = end
+    }
+    if at < d.len() { between(mut out, at, d.len(), d) }
+    out
+}
+
+fn between(mut out: Vec<Part>, from: u64, to: u64, d: [u8]) {
+    let blank = is_blank(d[from..to])
+    out.push(Part { at: from, len: to - from, kind: if blank { Kind.Padding } else { Kind.Unknown }, name: "" })
+}
+
+/// Whether it's all one of the bytes that linkers fill gaps with.
+pub fn is_blank(d: [u8]) -> bool {
+    if d.len() == 0 { return true }
+    let b = d[0]
+    (b == 0 || b == 0xcc || b == 0x90) && run_of(d, 0) == d.len()
+}
+
+/// How many times the byte at `from` is repeated there.
+pub fn run_of(d: [u8], from: u64) -> u64 {
+    let b = d[from]
+    let wide = b.to_u64().wrapping_mul(0x0101010101010101)
+    let at = from
+    while d.len() - at >= 8 && std.bytes.load_u64_le(d, at) == wide { at += 8 }
+    while at < d.len() && d[at] == b { at += 1 }
+    at - from
+}
+
+/// Gives a stretch inside other parts a kind and name of its own. Only parts of kind `inside` are cut.
+pub fn carve(mut parts: Vec<Part>, at: u64, len: u64, from: Kind, kind: Kind, name: str) {
+    if len == 0 { return }
+    let end = at.saturating_add(len)
+    let out: Vec<Part> = []
+    for p in parts {
+        let p_end = p.at + p.len
+        if p.kind != from || end <= p.at || at >= p_end {
+            out.push(p.clone())
+            continue
+        }
+        let a = std.num.max(at, p.at)
+        let b = std.num.min(end, p_end)
+        if a > p.at { out.push(Part { at: p.at, len: a - p.at, kind: p.kind, name: p.name.clone() }) }
+        out.push(Part { at: a, len: b - a, kind, name: name.clone() })
+        if b < p_end { out.push(Part { at: b, len: p_end - b, kind: p.kind, name: p.name.clone() }) }
+    }
+    parts = out
+}
+
+/// Puts symbols in order, and keeps one for each address: one with a name if there is one, then the longest.
+pub fn tidy(move all: Vec<Symbol>) -> Vec<Symbol> {
+    all.sort_by() { a, b =>
+        if a.addr != b.addr { a.addr.cmp(b.addr) }
+        else if (a.name_len == 0) != (b.name_len == 0) { if a.name_len == 0 { std.Ordering.Greater } else { std.Ordering.Less } }
+        else { b.size.cmp(a.size) }
+    }
+    let out: Vec<Symbol> = Vec.with_capacity(all.len())
+    for s in all {
+        if out.len() > 0 && out[out.len() - 1].addr == s.addr { continue }
+        out.push(s)
+    }
+    out
+}
