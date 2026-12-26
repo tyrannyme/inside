@@ -172,6 +172,7 @@ test "what a file names is found, in any place" {
         ("2024-01-30 16:01:20 $hash", "SQLite 2024-01-30"), ("2024-01-30 16:01:20 not a number", ""),
         ("/home/someone/project/main.c", "/home/someone"), ("https://example.com/home/page/", ""), ("C:\\Users\\someone\\a.c", "\\Users\\someone"),
         ("/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-json-1.0.219/src/lib.rs", "serde-json 1.0.219"),
+        ("/api/home/someone/list", ""), ("AOMedia Project AV1 Encoder 3.15.2-81", "libaom 3.15.2"), ("WebM Project VP9 Decoder v1.17.0-67", "libvpx 1.17.0"),
         ("<jemalloc>: Error", "jemalloc"), ("nothing to see", ""),
     ]
     for (text, want) in cases {

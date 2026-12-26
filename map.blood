@@ -37,7 +37,8 @@ fn boxes(d: [u8], p: inside.Program) -> Vec<Box> {
         }
         if k == .Code && inside.summary.tells(p) {
             for o in inside.summary.owners(d, p) {
-                if o.name == "" || o.size > left { continue }
+                // Too small to see, it stays with the other code.
+                if o.name == "" || o.size > left || o.size < p.size / 150 { continue }
                 left -= o.size
                 inner.push(Box { name: o.name.clone(), size: o.size, color: tint })
             }

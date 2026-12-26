@@ -242,10 +242,10 @@ pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
 fn is_crumb(p: inside.Program, k: inside.Kind) -> bool { let n = p.total(k); n > 0 && k != .Unknown && n.saturating_mul(200) < p.size }
 
 fn versions(ts: Vec<inside.traces.Trace>, most: u64) -> str {
-    some([(if t.version == "" { t.name.clone() } else { "${t.name} ${t.version}" }) for t in ts], most)
+    some([(if t.version == "" { t.name.clone() } else { "${t.name}\u{a0}${t.version}" }) for t in ts], most)
 }
 
-fn trace_row(l: Look, label: str, text: str) -> str { "  ${l.paint(DIM, left(label, 13))}${wrap(text, l.width - 1, 15)}\n" }
+fn trace_row(l: Look, label: str, text: str) -> str { "  ${l.paint(DIM, left(label, 13))}${wrap(text, l.width - 1, 15).replace("\u{a0}", " ")}\n" } // a name stays with its version
 
 /// What the file says about itself, stripped or not.
 fn traces(p: inside.Program, l: Look, all: bool) -> str {
@@ -261,7 +261,7 @@ fn traces(p: inside.Program, l: Look, all: bool) -> str {
         rows.push(trace_row(l, label, "${commas(ts.len())}${if twice > 0 { ", $twice of them in more than one version" } else { "" }}: ${versions(ts, if all { ts.len() } else { 5u64 })}"))
     }
     if tools.len() > 0 { rows.push(trace_row(l, "Made with", versions(tools, 5))) }
-    if homes.len() > 0 { rows.push(trace_row(l, "Home folders", some(["${h.name} (${commas(h.times)} ${if h.times == 1 { "time" } else { "times" }})" for h in homes], if all { homes.len() } else { 3u64 }))) }
+    if homes.len() > 0 { rows.push(trace_row(l, "Home folders", some(["${h.name}\u{a0}(${commas(h.times)}\u{a0}${if h.times == 1 { "time" } else { "times" }})" for h in homes], if all { homes.len() } else { 3u64 }))) }
     if rows == "" { "" } else { "${heading(l, "Named inside", if p.stripped { "stripping leaves these in" } else { "" })}$rows" }
 }
 
@@ -282,12 +282,13 @@ fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     // Without a name, a function is only a number.
     let nameless: u64 = 0
     for s in rows { if s.name_len == 0 { nameless += 1 } }
-    if !all && nameless * 2 > rows.len() { return "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "$note. The biggest is ${bytes(rows[0].size)}.")}\n" }
+    let few = known < code / 5
+    if !all && (few || nameless * 2 > rows.len()) { return "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "$note${if few { "" } else { ". The biggest is ${bytes(rows[0].size)}" }}")}\n" }
     let out = heading(l, "Biggest functions", note)
     for s in rows { out.push(row(l, s.size, p.size, inside.summary.name_of(d, s))) }
 
     let data = inside.summary.biggest(p, false, if all { p.symbols.len() + 1 } else { 3u64 })
-    if data.len() > 0 && data[0].size >= 1000 {
+    if data.len() > 0 && data[0].size >= std.num.max(1000, p.size / 50) {
         out.push(heading(l, "Biggest named data", ""))
         for s in data { if s.size >= 1000 || all { out.push(row(l, s.size, p.size, inside.summary.name_of(d, s))) } }
     }

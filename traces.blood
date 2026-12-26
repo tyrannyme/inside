@@ -96,6 +96,12 @@ fn version(d: [u8], at: u64) -> str {
     if end == at || end - at > 24 { "" } else { std.text.from_utf8_lossy(d[at..end]) }
 }
 
+/// The same, after a letter or two: `v1.14.0`.
+fn first_version(d: [u8], at: u64) -> str {
+    for i in at..at + 4 { if is_digit(inside.u8_at(d, i)) { return version(d, i) } }
+    ""
+}
+
 fn library(name: str, version: str) -> Option<Trace> {
     if version.starts_with("000") { return .Some(Trace { what: .Library, name: name.clone() }) } // built without a number
     if version == "" { .None } else { .Some(Trace { what: .Library, name: name.clone(), version: version.clone() }) }
@@ -115,8 +121,8 @@ fn known(d: [u8], at: u64, mut crates: Map<u64, u64>, mut out: Vec<Trace>) -> Op
         'L' => if goes_on(d, at, b"vc") { library("libavcodec", version(d, at + 4)) } else if goes_on(d, at, b"aJIT ") { library("LuaJIT", version(d, at + 7)) }
             else if goes_on(d, at, b"a 5.") { library("Lua", version(d, at + 4)) } else { .None },
         'o' => if at >= 3 && goes_on(d, at, b"us ") && d[at - 3..at] == b"lib" { library("Opus", version(d, at + 5)) } else { .None },
-        'W' => if goes_on(d, at, b"bM Project VP") && is_digit(inside.u8_at(d, at + 15)) { library("libvpx", version(d, at + 26)) } else { .None },
-        'A' => if goes_on(d, at, b"Media Project AV1 ") { library("libaom", version(d, at + 29)) } else { .None },
+        'W' => if goes_on(d, at, b"bM Project VP") && is_digit(inside.u8_at(d, at + 15)) { library("libvpx", first_version(d, at + 25)) } else { .None },
+        'A' => if goes_on(d, at, b"Media Project AV1 ") { library("libaom", first_version(d, at + 27)) } else { .None },
         'c' => if at >= 3 && goes_on(d, at, b"rl/") && d[at - 3..at] == b"lib" { library("curl", version(d, at + 5)) } else { .None },
         'i' => if goes_on(d, at, b"udt") { library("ICU", version(d, at + 5)) } else { .None },
         'x' => if goes_on(d, at, b"at_") { library("Expat", version(d, at + 5)) } else if goes_on(d, at, b"64 - core ") { library("x264", version(d, at + 12)) } else { .None },
@@ -147,15 +153,15 @@ fn sqlite(d: [u8], at: u64) -> Option<Trace> {
     library("SQLite", std.text.from_utf8_lossy(d[at..at + 10]))
 }
 
+fn word_letter(b: u8) -> bool { is_digit(b.to_u64()) || (b | 32u8) >= 'a' && (b | 32u8) <= 'z' || b == '_' || b == '-' || b == '.' }
+
 /// Someone's own folder. In a web address the same words mean something else.
 fn home(d: [u8], at: u64, skip: u64) -> Option<Trace> {
-    if at > 0 && (d[at - 1] == '.' || d[at - 1] == '/' || d[at - 1] == '}') { return .None }
-    let start = at
-    while start > 0 && at - start < 64 && d[start - 1] > 32 && d[start - 1] < 127 && d[start - 1] != '/' { start -= 1 }
-    if start >= 3 && d[start - 3..start] == b"://" { return .None }
+    // Going on from another word, it's part of a longer path or address.
+    if at > 0 && (word_letter(d[at - 1]) || d[at - 1] == '/' || d[at - 1] == '}') { return .None }
     let from = at + skip
     let end = from
-    while end < d.len() && end - from < 33 && (is_digit(d[end].to_u64()) || (d[end] | 32u8) >= 'a' && (d[end] | 32u8) <= 'z' || d[end] == '_' || d[end] == '-' || d[end] == '.') { end += 1 }
+    while end < d.len() && end - from < 33 && word_letter(d[end]) { end += 1 }
     if end == from || end - from == 33 || end >= d.len() || d[end] != d[at] { return .None }
     let name = std.text.from_utf8_lossy(d[at..end])
     if name.contains("..") || name.ends_with("/.") { return .None }

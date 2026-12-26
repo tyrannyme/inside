@@ -1,0 +1,4 @@
+* text=auto eol=lf
+fixtures/linux* binary
+fixtures/mac* binary
+fixtures/*.exe binary
