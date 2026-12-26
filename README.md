@@ -57,6 +57,38 @@ New  +15 B
 
 Functions are matched by name, even where the compiler adds a different number to the name in each build. In files without names it compares sections, and the versions of what is built in.
 
+## Packed programs, and what they carry
+
+This is a small Windows program in one section, which calls all of itself code:
+
+```console
+$ inside fixtures/packed.exe
+packed.exe                                               14.8 KB (14,848 bytes)
+Windows program, x86-64, 64-bit (PE)
+39% of it is packed, so what it does is out of sight. Nothing here could go.
+
+■ Code           3.0 KB   20%  the instructions it runs      .stub
+■ Packed         5.8 KB   39%  compressed or encrypted       .stub
+■ Resources      5.2 KB   35%  what it carries along         2 icons LEVELS …
+...
+Resources
+    4.2 KB  28%  2 icons  48×48 PNG, 16×16
+     300 B   2%  LEVELS
+      92 B   1%  version  1.2.3.4
+      76 B   1%  manifest  asks to run as administrator
+      34 B  <1%  icon list
+
+Packed                                                                 measured
+    5.8 KB  39%  7.96 of 8 bits in each byte, in .stub
+  Not in the file, but 32.8 KB in memory: .text, .data
+  Its other code has 6.91. The edges of each piece are close, not exact.
+  Guess: the program is in there, and unpacks itself when it starts.
+```
+
+What the file says about a place counts for more than the section around it. That goes for everything a Windows header points to, for tables between instructions in Linux and Mac programs, and for the encrypted part of an App Store program.
+
+Packed bytes are found by measuring. Compressed bytes use all values equally often, which instructions never do.
+
 ## What it finds
 
 - **Functions**, with C++, Rust and Blood names made readable. From C++ names it leaves out the parameters.
@@ -71,7 +103,9 @@ Functions are matched by name, even where the compiler adds a different number t
 
 - **Sizes of functions on Windows and Macs** aren't always in the file. There a function is taken to reach to the next one. Sizes of single pieces of data aren't in there at all, so they're left out.
 - **Stripped programs** often have no names left. It says so, and shows the rest.
-- **Packed programs** hide what's inside until they run.
+- **Packed programs** hide what's inside until they run. It says how much is packed, not what's in there.
+- **Compressed data** isn't pointed out in the data of an ordinary program. Tables for encryption and checksums look the same, and most programs have some. The same goes for .NET, which keeps such tables among its code.
+- **Weak packing**, such as LZ4, can look like code. In a big program, a packed stretch smaller than about a hundredth of the code can be missed.
 
 ## Speed
 

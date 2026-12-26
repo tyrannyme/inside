@@ -2,3 +2,4 @@
 fixtures/linux* binary
 fixtures/mac* binary
 fixtures/*.exe binary
+fixtures/*.dll binary

@@ -203,10 +203,13 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         }
     }
     if secs.len() == 0 {
+        for s in segs { if s.type == 1 && s.in_file == 0 && s.flags & 1 != 0 && s.in_memory > 0 { p.absent.push(("", s.in_memory)) } }
         for s in segs { if s.type == 1 && s.in_memory > s.in_file { p.memory = p.memory.saturating_add(s.in_memory - s.in_file) } }
     }
     if last < d.len() { parts.push(inside.Part { at: last, len: d.len() - last, kind: .Added, name: "" }) }
     p.parts = inside.cover(move parts, d)
+    let found = if secs.len() == 0 { in_segments(d, h, segs) } else { data_in_code(d, h, secs) }
+    inside.overlay(mut p.parts, move found)
 
     let table = secs.find_index() { s => s.type == SYMTAB }
     p.stripped = table is .None && h.type != CORE
@@ -216,7 +219,7 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     for f in search.split(":") { if f != "" { p.search.push(f.clone()) } }
 
     if beyond { p.remarks.push("It's cut short or damaged: parts it lists are outside the file.") }
-    if secs.len() == 0 && h.type != CORE { p.remarks.push("It has no list of sections, so only code and data can be told apart.") }
+    if secs.len() == 0 && h.type != CORE { p.remarks.push("It has no list of sections, so there's less to tell its parts apart by.") }
     if has(secs, "UPX!") || std.bytes.find(d, 0, std.num.min(d.len(), 1024), b"UPX!") < std.num.min(d.len(), 1024) { p.remarks.push("It's packed with UPX: the real program is compressed, and out of sight.") }
 
     // An object file still needs its names to be linked.
@@ -227,6 +230,73 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         if packed > 0 { p.cuts.push(inside.Cut { what: "Compressed names", why: "only for debugging", how: "objcopy -R .gnu_debugdata", saves: packed, of: .Some(.Debug) }) }
     }
     p
+}
+
+/// Tables that the names in a file say lie between the instructions.
+fn data_in_code(d: [u8], h: Header, secs: Vec<Section>) -> Vec<inside.Part> {
+    let out: Vec<inside.Part> = []
+    let each: u64 = if h.wide { 24 } else { 16 }
+    // On these processors, `$d` marks where data starts, and `$x`, `$a` or `$t` where instructions go on.
+    let marked = h.machine == 40 || h.machine == 183 || h.machine == 243
+    let marks: Vec<(u64, u64, bool)> = [] // section, place in the file, whether data starts there
+    for s in secs {
+        if s.type != SYMTAB || s.link >= secs.len() { continue }
+        let names = secs[s.link].at
+        for i in 0..count_of(d, s.at, each, s.size / each) {
+            let at = s.at + i * each
+            let type = d[at + (if h.wide { 4u64 } else { 12u64 })] & 15
+            if type != 1 && !(marked && type == 0) { continue }
+            let home = inside.u16_at(d, at + (if h.wide { 6u64 } else { 14u64 }), h.big)
+            if home == 0 || home >= secs.len() || secs[home].flags & RUNS == 0 || secs[home].type == NOBITS { continue }
+            let of = secs[home]
+            let value = if h.wide { inside.u64_at(d, at + 8, h.big) } else { inside.u32_at(d, at + 4, h.big) }
+            let inner = if h.type == OBJECT { value } else { value.saturating_sub(of.addr) }
+            if inner >= of.size || (h.type != OBJECT && value < of.addr) { continue }
+            let place = of.at.saturating_add(inner)
+            if type == 1 {
+                let size = if h.wide { inside.u64_at(d, at + 16, h.big) } else { inside.u32_at(d, at + 8, h.big) }
+                if size > 0 { out.push(inside.Part { at: place, len: std.num.min(size, of.size - inner), kind: .Data, name: "" }) }
+                continue
+            }
+            let name = names.saturating_add(inside.u32_at(d, at, h.big))
+            if inside.u8_at(d, name) != 36 { continue } // the letter $
+            let c = inside.u8_at(d, name + 1)
+            if (c == 'd' || c == 'x' || c == 'a' || c == 't') && (inside.u8_at(d, name + 2) == 0 || inside.u8_at(d, name + 2) == '.' || h.machine == 243) { marks.push((home, place, c == 'd')) }
+        }
+    }
+    marks.sort_by() { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 0..marks.len() {
+        if !marks[i].2 { continue }
+        let end = if i + 1 < marks.len() && marks[i + 1].0 == marks[i].0 { marks[i + 1].1 } else { secs[marks[i].0].at.saturating_add(secs[marks[i].0].size) }
+        if end > marks[i].1 { out.push(inside.Part { at: marks[i].1, len: end - marks[i].1, kind: .Data, name: "" }) }
+    }
+    out
+}
+
+/// Without sections, the system still has to find these.
+fn in_segments(d: [u8], h: Header, segs: Vec<Segment>) -> Vec<inside.Part> {
+    let out: Vec<inside.Part> = []
+    if h.type == CORE { return out }
+    let table = d.len()
+    let size: u64 = 0
+    for s in segs {
+        let (kind, name): (inside.Kind, str) = match s.type {
+            2 => (inside.Kind.Loading, "dynamic section"), 3 => (inside.Kind.Loading, "interpreter"), 4 => (inside.Kind.Notes, "notes"), 0x6474e550 => (inside.Kind.Unwinding, "unwinding index"), _ => { continue }
+        }
+        if s.type == 2 { table = s.at; size = s.in_file }
+        out.push(inside.Part { at: s.at, len: s.in_file, kind, name })
+    }
+    let each: u64 = if h.wide { 16 } else { 8 }
+    let tags: Vec<u64> = Vec.filled(26, 0u64)
+    for i in 0..count_of(d, table, each, size / each) {
+        let tag = word(d, table + i * each, h)
+        if tag == 0 { break }
+        if tag < 26 { tags[tag] = word(d, table + i * each + each / 2, h) }
+    }
+    for (at, len, name) in [(5u64, 10u64, "names of what it shares"), (7u64, 8u64, "relocations"), (17u64, 18u64, "relocations"), (23u64, 2u64, "relocations")] {
+        if tags[at] > 0 && tags[len] > 0 { out.push(inside.Part { at: place(d, segs, tags[at]), len: tags[len], kind: .Loading, name: name.clone() }) }
+    }
+    out
 }
 
 fn has(secs: Vec<Section>, name: str) -> bool {

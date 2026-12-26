@@ -119,21 +119,21 @@ pub fn wrap(text: str, width: u64, indent: u64) -> str {
 
 pub fn label(k: inside.Kind) -> str {
     match k {
-        .Code => "Code", .Data => "Data", .Embedded => "Files inside", .Resources => "Resources", .Loading => "Loading", .Unwinding => "Error paths", .Names => "Names",
+        .Code => "Code", .Packed => "Packed", .Data => "Data", .Embedded => "Files inside", .Resources => "Resources", .Loading => "Loading", .Unwinding => "Error paths", .Names => "Names",
         .Debug => "Debug info", .Notes => "Build notes", .Headers => "Headers", .Signature => "Signature", .Added => "Added on", .Padding => "Empty", .Unknown => "Unexplained",
     }
 }
 
 fn explain(k: inside.Kind) -> str {
     match k {
-        .Code => "the instructions it runs", .Data => "texts, tables, fixed values", .Embedded => "whole files, packed in", .Resources => "icons, version, windows",
+        .Code => "the instructions it runs", .Packed => "compressed or encrypted", .Data => "texts, tables, fixed values", .Embedded => "whole files, packed in", .Resources => "what it carries along",
         .Loading => "connects it to libraries", .Unwinding => "how to back out of an error", .Names => "what its functions are called", .Debug => "links the code to its source",
         .Notes => "left by the build tools", .Headers => "the file's table of contents", .Signature => "proves who made it", .Added => "after the program's own end",
         .Padding => "unused, between the parts", .Unknown => "nothing says what this is",
     }
 }
 
-pub fn kinds() -> Vec<inside.Kind> { [.Code, .Data, .Embedded, .Resources, .Loading, .Unwinding, .Names, .Debug, .Notes, .Headers, .Signature, .Added, .Padding, .Unknown] }
+pub fn kinds() -> Vec<inside.Kind> { [.Code, .Packed, .Data, .Embedded, .Resources, .Loading, .Unwinding, .Names, .Debug, .Notes, .Headers, .Signature, .Added, .Padding, .Unknown] }
 
 /// The technical names of the parts of one kind, biggest first, each once.
 pub fn technical(p: inside.Program, k: inside.Kind) -> Vec<str> {
@@ -155,6 +155,78 @@ pub fn files_inside(p: inside.Program) -> Vec<str> {
     }
     out
 }
+
+/// Resources of one sort. `details` are about single ones, biggest first.
+pub struct Carried { name: str, size: u64, count: u64, details: Vec<str> }
+
+/// What a Windows program carries along, by sort, biggest first. The index of them isn't one.
+pub fn carried(p: inside.Program) -> Vec<Carried> {
+    let places: Map<str, u64> = Map.new()
+    let out: Vec<Carried> = []
+    let sorted = [(x.len, x.name.clone(), x.detail.clone()) for x in p.parts if x.kind == .Resources && !is_place(x.name)]
+    sorted.sort_by() { a, b => b.0.cmp(a.0) }
+    for (size, name, detail) in sorted {
+        let i = places.lookup(name) ?? out.len()
+        if i == out.len() { places.insert(name.clone(), i); out.push(Carried { name: name.clone(), size: 0, count: 0, details: [] }) }
+        out[i].size += size
+        out[i].count += 1
+        if detail != "" && !out[i].details.contains(detail) { out[i].details.push(detail.clone()) }
+    }
+    for c in mut out { if c.count > 1 { c.name = "${commas(c.count)} ${plural(c.name)}" } }
+    out.sort_by() { a, b => b.size.cmp(a.size) }
+    out
+}
+
+/// Whether it's the name of a stretch, and not of a thing in it.
+fn is_place(name: str) -> bool { name == "" || name == "resource index" || name.starts_with(".rsrc") }
+
+/// A name that the program made up itself, such as `LEVELS` or `type 300`, stays as it is.
+fn plural(name: str) -> str { if name.ends_with("s") || name.starts_with("type ") || name != std.text.ascii_lower_str(name) { name.clone() } else if name.ends_with("entry") { "${name[0..name.len() - 1]}ies" } else { "${name}s" } }
+
+fn resources(p: inside.Program, l: Look, all: bool) -> str {
+    let rows = carried(p)
+    if rows.len() == 0 || (!all && is_crumb(p, .Resources)) { return "" }
+    let out = heading(l, "Resources", "")
+    let shown: u64 = 0
+    for r in rows {
+        if shown == 6 && !all { break }
+        shown += 1
+        let more = if r.details.len() == 0 { "" } else { "  ${some(r.details, if all { r.details.len() } else { 4u64 })}" }
+        out.push(row(l, r.size, p.size, "${r.name}$more"))
+    }
+    out
+}
+
+/// What was measured, and apart from that what it may mean.
+fn packed(d: [u8], p: inside.Program, l: Look) -> str {
+    let measured = false
+    let rows = ""
+    let count: u64 = 0
+    for x in p.parts {
+        if x.kind != .Packed { continue }
+        count += 1
+        if x.detail == "" { measured = true }
+        if count > 4 { continue }
+        rows.push(row(l, x.len, p.size, if x.detail != "" { x.detail.clone() } else { "${hundredths(inside.packed.bits(d, [(x.at, x.len)]))} of 8 bits in each byte${if x.name == "" { "" } else { ", in ${x.name}" }}" }))
+    }
+    if count > 4 { rows.push("  ${l.paint(DIM, "and ${count - 4} more")}\n") }
+    let names = [(if a.0 == "" { "a part that runs" } else { a.0.clone() }) for a in p.absent if a.1 >= 4096]
+    if count == 0 && !(p.absent.any() { a => a.1 >= 4096 }) { return "" }
+    let taken: u64 = 0
+    for a in p.absent { if a.1 >= 4096 { taken += a.1 } }
+    if names.len() > 0 { rows.push("  ${l.paint(DIM, "Not in the file, but ${bytes(taken)} in memory:")} ${fit(some(names, 3), l.width.saturating_sub(50))}\n") }
+    if measured {
+        let code: Vec<(u64, u64)> = []
+        let size: u64 = 0
+        for x in p.parts { if x.kind == .Code { code.push((x.at, x.len)); size += x.len } }
+        if size >= 1024 { rows.push("  ${l.paint(DIM, wrap("Its other code has ${hundredths(inside.packed.bits(d, code))}. The edges of each piece are close, not exact.", l.width - 1, 2))}\n") }
+        rows.push("  ${wrap("Guess: ${if names.len() > 0 { "the program is in there, and unpacks itself when it starts." } else { "compressed or encrypted, and unpacked when it runs." }}", l.width - 1, 2).replace("Guess:", l.paint(AMBER, "Guess:"))}\n")
+    } else if count == 0 { rows.push("  ${l.paint(AMBER, "Guess:")} something fills that in when it starts.\n") }
+    "${heading(l, "Packed", if measured { "measured" } else if count > 0 { "the file says so" } else { "" })}$rows"
+}
+
+/// 797 as 7.97.
+fn hundredths(n: u64) -> str { "${n / 100}.${n / 10 % 10}${n % 10}" }
 
 fn heading(l: Look, title: str, note: str) -> str {
     let room = l.width.saturating_sub(columns(title) + columns(note) + 1)
@@ -196,7 +268,15 @@ fn headline(p: inside.Program) -> str {
     let most = inside.Kind.Code
     for k in kinds() { if p.total(k) > p.total(most) { most = k } }
     let rest = if gone == 0 { "Nothing here could go." } else if part(gone, p) == 0 { "Almost nothing could go." } else { "${percent(gone, p.size)} could go." }
-    "${percent(p.total(most), p.size)} of it is ${std.text.ascii_lower_str(label(most))}. $rest"
+    let hidden = p.total(.Packed)
+    if most == .Packed { return "${percent(hidden, p.size)} of it is packed, so what it does is out of sight. $rest" }
+    let what = std.text.ascii_lower_str(label(most))
+    if most == .Resources {
+        let sorts = carried(p)
+        if sorts.len() > 0 && sorts[0].size * 10 >= p.total(most) * 9 { what = if sorts[0].count == 1 { "one ${sorts[0].name}" } else { sorts[0].name.clone() } }
+    }
+    let also = if part(hidden, p) >= 5 { ", and ${percent(hidden, p.size)} is packed" } else { "" }
+    "${percent(p.total(most), p.size)} of it is ${fit(what, 24)}$also. $rest"
 }
 
 /// Red is for what could go, as on the map.
@@ -218,7 +298,7 @@ pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     for k in kinds() {
         let size = p.total(k)
         if size == 0 || (!all && crumbs.len() > 1 && is_crumb(p, k)) { continue }
-        let names = if k == .Embedded { files_inside(p) } else { technical(p, k) }
+        let names = if k == .Embedded { files_inside(p) } else if k == .Resources { [r.name.clone() for r in carried(p)] } else { technical(p, k) }
         let text = explain(k)
         if k == .Added && names.len() > 0 { text = names[0].clone() }
         let room = l.width.saturating_sub(33)
@@ -230,6 +310,8 @@ pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     }
     if !all && crumbs.len() > 1 { out.push("${l.paint(DIM, "■")} ${left("The rest", 13)}${right(bytes(crumbs_size), 8)}${right(percent(crumbs_size, p.size), 6)}  ${l.paint(DIM, whole(crumbs, l.width - 33, ", "))}\n") }
     if p.memory >= 1000000 { out.push("  ${l.paint(DIM, "Sets aside ${bytes(p.memory)} more of memory when it starts.")}\n") }
+    out.push(resources(p, l, all))
+    out.push(packed(d, p, l))
     out.push(traces(p, l, all))
     out.push(functions(d, p, l, all))
     out.push(libraries(p, l))
@@ -275,6 +357,7 @@ fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     // A few leftovers of the C library say nothing about the program.
     if count == 0 || (hidden && known < code / 20) {
         return if p.what == "object file" || p.what == "crash dump" { "" }
+            else if hidden && p.total_here(.Packed) > code { "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "hidden: most of the code is packed")}\n" }
             else if hidden { "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "hidden: this file was stripped of their names and places")}\n" } else { "" }
     }
     let note = if known < code / 10 * 9 { "${commas(count)} known, ${percent(known, code)} of the code" } else if !hidden { "${commas(count)} in all" } else if named == 0 { "${commas(count)}, names stripped" } else { "${commas(count)}, only ${commas(named)} still named" }

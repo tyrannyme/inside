@@ -7,7 +7,7 @@ namespace inside.contents
 /// A stretch of data, and what was found in it.
 struct Look { marks: Vec<Mark>, zeros: Vec<(u64, u64)> }
 
-@derive(Copy) struct Range { from: u64, to: u64, unfinished: bool, counts: bool }
+@derive(Copy) struct Range { from: u64, to: u64, unfinished: bool, counts: bool, resource: bool }
 
 /// Copies shorter than this are left alone: small tables and texts are often alike by chance.
 const LEAST_COPY: u64 = 1024
@@ -26,7 +26,7 @@ pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
         let from = x.at
         while from < x.at + x.len {
             let to = std.num.min(from + CHUNK, x.at + x.len)
-            ranges.push(Range { from, to, unfinished: x.unfinished, counts: x.at >= p.from && x.at < p.to })
+            ranges.push(Range { from, to, unfinished: x.unfinished, counts: x.at >= p.from && x.at < p.to, resource: x.kind == .Resources })
             from = to
         }
     }
@@ -40,12 +40,12 @@ pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
         let l = found[i]
         if ranges[i].counts { for z in l.zeros { empty.push(z) } }
         for m in l.marks {
-            if !m.file || m.at < end { continue }
+            if !m.file || m.at < end || ranges[i].resource { continue }
             if no_zip && d[m.at] == 'P' { continue }
             let (len, name) = inside.files.known(d, m.at)
             if len == 0 && d[m.at] == 'P' { no_zip = true }
             if len < 32 || !inside.fits(d, m.at, len) { continue }
-            files.push(inside.Part { at: m.at, len, kind: .Embedded, name })
+            files.push(inside.Part { at: m.at, len, kind: .Embedded, name, detail: inside.files.picture(d, m.at) })
             end = m.at + len
         }
     }
@@ -69,13 +69,13 @@ fn place(parts: Vec<inside.Part>, files: Vec<inside.Part>) -> Vec<inside.Part> {
         while i < files.len() && files[i].at < end {
             let f = files[i]
             if f.at >= at && f.at + f.len <= end {
-                if f.at > at { out.push(inside.Part { at, len: f.at - at, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished }) }
+                if f.at > at { out.push(inside.Part { at, len: f.at - at, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished, detail: p.detail.clone() }) }
                 out.push(f.clone())
                 at = f.at + f.len
             }
             i += 1
         }
-        if at < end { out.push(inside.Part { at, len: end - at, kind: p.kind, name: p.name.clone() }) }
+        if at < end { out.push(inside.Part { at, len: end - at, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished, detail: p.detail.clone() }) }
     }
     out
 }

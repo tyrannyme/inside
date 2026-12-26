@@ -40,6 +40,14 @@ pub fn added(d: [u8], at: u64) -> str {
     ""
 }
 
+/// How big a picture is, if one that says so at its start is here.
+pub fn picture(d: [u8], at: u64) -> str {
+    let w = inside.u32_at(d, at, true)
+    if w == 0x89504e47 && inside.u32_at(d, at + 12, true) == 0x49484452 { return "${inside.u32_at(d, at + 16, true)}×${inside.u32_at(d, at + 20, true)} PNG" }
+    if w == 0x47494638 { return "${inside.u16_at(d, at + 6, false)}×${inside.u16_at(d, at + 8, false)} GIF" }
+    ""
+}
+
 fn png(d: [u8], start: u64) -> u64 {
     if inside.u32_at(d, start + 4, true) != 0x0d0a1a0a { return 0 }
     let at = start + 8

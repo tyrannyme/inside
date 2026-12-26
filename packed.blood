@@ -1,0 +1,172 @@
+/// Tells compressed and encrypted bytes from instructions, by measuring how evenly their values are spread.
+///
+/// Only code is measured. Tables of random numbers, as for encryption, look the same as compressed bytes, and
+/// ordinary programs are full of them; but no processor's instructions come close. Data is measured too when the
+/// file lists parts that it doesn't have, because then something has to fill them.
+namespace inside.packed
+
+/// How many bytes are measured together.
+const WINDOW: u64 = 1024
+/// Fewer bytes than this say too little.
+const LEAST: u64 = 2048
+/// In thousands of a bit for each byte. Code stays under 7000, and compressed bytes over 7700, when 1024 are measured.
+const LINE: u64 = 7500
+const CHUNK: u64 = 4194304
+
+@derive(Copy) struct Range { from: u64, to: u64 }
+
+/// Finds the packed stretches of a program, and makes them parts of their own.
+pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
+    let homes: Vec<Range> = []
+    let ranges: Vec<Range> = []
+    let sum: u64 = 0
+    for x in p.parts {
+        if x.len < LEAST || !((x.kind == .Code && !p.mixed) || (x.kind == .Data && p.absent.len() > 0)) { continue }
+        homes.push(Range { from: x.at, to: x.at + x.len })
+        sum += x.len
+        let from = x.at
+        while from < x.at + x.len {
+            let to = std.num.min(from + CHUNK, x.at + x.len)
+            ranges.push(Range { from, to })
+            from = to
+        }
+    }
+    if sum == 0 { return }
+    let table: Vec<u64> = [(log2(n) * n.to_f64() * 1000.0).to_u64() for n in 0..WINDOW + 1]
+    // Looking at all code of a big program takes longer than the rest together, and a packed one is packed nearly whole.
+    let step = std.num.max(sum / 256, WINDOW)
+    let found: Vec<Vec<Range>> = if sum > CHUNK { std.tasks.par_map_dynamic(ranges, 1) { r => rough(d, r, step, table) } } else { ranges.map() { r => rough(d, r, step, table) } }
+    let parts: Vec<inside.Part> = []
+    let home: u64 = 0
+    for f in found {
+        for r in f {
+            while homes[home].to <= r.from { home += 1 }
+            let h = homes[home]
+            // A short dip doesn't end it, and neither does the edge between two cores' work.
+            if parts.len() > 0 {
+                let last = parts.len() - 1
+                if parts[last].at >= h.from && r.from <= parts[last].at + parts[last].len + WINDOW { parts[last].len = r.to - parts[last].at; continue }
+            }
+            parts.push(inside.Part { at: r.from, len: r.to - r.from, kind: .Packed, name: "" })
+        }
+    }
+    if parts.len() == 0 { return }
+    home = 0
+    for x in mut parts {
+        while homes[home].to <= x.at { home += 1 }
+        let from = start_of(d, homes[home], x.at, x.at + x.len)
+        let to = end_of(d, homes[home], x.at, x.at + x.len)
+        // A few bytes at the edge can't be told apart, and are no instructions of their own.
+        if from - homes[home].from < 32 { from = homes[home].from }
+        if homes[home].to - to < 32 { to = homes[home].to }
+        x.at = from
+        x.len = to - from
+    }
+    inside.overlay(mut p.parts, move parts)
+}
+
+/// Measures a place here and there, and where it's packed, how far that goes.
+fn rough(d: [u8], r: Range, step: u64, table: Vec<u64>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let counts: Vec<u64> = Vec.filled(256, 0u64)
+    let at = r.from
+    let done = r.from
+    while at + WINDOW <= r.to {
+        if !is_even(d, at, table, mut counts) { at += step; continue }
+        let from = at
+        while from >= done + 256 && is_even(d, from - 256, table, mut counts) { from -= 256 }
+        let last = at
+        for stride in [WINDOW, 256u64] { while last + stride + WINDOW <= r.to && is_even(d, last + stride, table, mut counts) { last += stride } }
+        // At the edge of what this core looks at, the rest may be on the other side.
+        if last + WINDOW - from >= LEAST || from < r.from + 256 || last + WINDOW + 256 > r.to { out.push(Range { from, to: last + WINDOW }) }
+        done = last + WINDOW
+        at = done
+    }
+    out
+}
+
+/// Whether the values of the bytes here are spread as evenly as in compressed bytes.
+fn is_even(d: [u8], at: u64, table: Vec<u64>, mut counts: Vec<u64>) -> bool {
+    // Code is full of zeros. Of 1024 random bytes about 4 are.
+    let zeros: u64 = 0
+    let nothing = std.simd.u8x32.splat(0u8)
+    for i in 0..WINDOW / 32 { zeros += std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, at + i * 32) == nothing).popcount().to_u64() }
+    if zeros > 20 { return false }
+    for i in 0u64..256 { counts[i] = 0 }
+    for b in d[at..at + WINDOW] { counts[b.to_u64()] += 1 }
+    let sum: u64 = 0
+    for c in counts { sum += table[c] }
+    10000 - sum / WINDOW >= LINE
+}
+
+/// The place where the bytes stop being like those before it. `from` is right to within about a window.
+fn start_of(d: [u8], home: Range, from: u64, to: u64) -> u64 {
+    let lo = std.num.max(home.from, from.saturating_sub(WINDOW))
+    let hi = std.num.min(from + WINDOW, to)
+    let model = model_of(d[std.num.max(home.from, lo.saturating_sub(4096))..lo])
+    let best = lo
+    let most: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in lo..hi {
+        sum += model[d[i].to_u64()]
+        if sum > most { most = sum; best = i + 1 }
+    }
+    best
+}
+
+fn end_of(d: [u8], home: Range, from: u64, to: u64) -> u64 {
+    let hi = std.num.min(home.to, to + WINDOW)
+    let lo = std.num.max(from + WINDOW, to - WINDOW)
+    let model = model_of(d[hi..std.num.min(home.to, hi + 4096)])
+    let best = hi
+    let most: f64 = 0.0
+    let sum: f64 = 0.0
+    let i = hi
+    while i > lo {
+        i -= 1
+        sum += model[d[i].to_u64()]
+        if sum > most { most = sum; best = i }
+    }
+    best
+}
+
+/// How much each value speaks for being more of these bytes, and not random. With few bytes, code in general counts.
+fn model_of(d: [u8]) -> Vec<f64> {
+    let counts: Vec<f64> = Vec.filled(256, 0.75)
+    counts[0] = 24.0
+    counts[255] = 6.0
+    counts[0x48] = 6.0
+    counts[0x8b] = 4.0
+    counts[0xcc] = 3.0
+    let sum: f64 = 0.0
+    for b in d { counts[b.to_u64()] += 1.0 }
+    for c in counts { sum += c }
+    [if c * 256.0 >= sum { log2_of(c * 256.0 / sum) } else { 0.0 - log2_of(sum / (c * 256.0)) } for c in counts]
+}
+
+/// How much each byte says, in hundredths of a bit: 800 for random or well compressed bytes, about 600 for code.
+pub fn bits(d: [u8], places: Vec<(u64, u64)>) -> u64 {
+    let counts: Vec<u64> = Vec.filled(256, 0u64)
+    let n: u64 = 0
+    for (at, len) in places { n += len; for b in d[at..at + len] { counts[b.to_u64()] += 1 } }
+    if n == 0 { return 0 }
+    let sum: f64 = 0.0
+    for c in counts { if c > 0 { sum += c.to_f64() * log2_of(n.to_f64() / c.to_f64()) } }
+    (sum / n.to_f64() * 100.0).to_u64()
+}
+
+fn log2(n: u64) -> f64 { if n < 2 { 0.0 } else { log2_of(n.to_f64()) } }
+
+/// The logarithm of a number that's 1 or more, one binary digit after the other.
+fn log2_of(x: f64) -> f64 {
+    let whole: f64 = 0.0
+    let rest = x
+    while rest >= 2.0 { rest = rest / 2.0; whole += 1.0 }
+    let digit: f64 = 0.5
+    for _ in 0..20 {
+        rest = rest * rest
+        if rest >= 2.0 { rest = rest / 2.0; whole += digit }
+        digit = digit / 2.0
+    }
+    whole
+}

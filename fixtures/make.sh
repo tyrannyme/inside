@@ -51,5 +51,14 @@ for cpu in arm64 x86_64; do
   ld64.lld -arch $cpu -platform_version macos 13.0 13.0 -oso_prefix "$work/" -e _start tiny-$cpu.o libSystem.tbd -o mac-$cpu
 done
 cp mac-arm64 "$here/mac"
+cp "$here/src/tables.s" tables.S
+clang --target=arm64-apple-macos13 -c tables.S -o tables-mac.o
+ld64.lld -arch arm64 -platform_version macos 13.0 13.0 -e _start tables-mac.o libSystem.tbd -o "$here/mac-tables"
+clang --target=aarch64-linux-gnu -c tables.S -o tables.o
+ld.lld -e start tables.o -o "$here/linux-tables"
+
+# Packed ones, which no linker makes.
+python3 "$here/make-packed.py" "$here"
+
 llvm-lipo -create mac-arm64 mac-x86_64 -output "$here/mac-universal"
 ls -l "$here"

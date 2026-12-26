@@ -49,7 +49,7 @@ pub fn read_universal(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         kinds.push("${processor(s.cpu)} ${inside.screen.bytes(s.len)}")
         if i != main { others += s.len }
         let other = if i == main { [] } else { read(d[s.at..s.at + s.len])?.parts }
-        for x in if i == main { p.parts.view_of() } else { other.view_of() } { parts.push(inside.Part { at: x.at + s.at, len: x.len, kind: x.kind, name: x.name.clone() }) }
+        for x in if i == main { p.parts.view_of() } else { other.view_of() } { parts.push(inside.Part { at: x.at + s.at, len: x.len, kind: x.kind, name: x.name.clone(), detail: x.detail.clone() }) }
     }
     p.parts = inside.cover(move parts, d)
     let last: u64 = 8 + count * each
@@ -86,6 +86,7 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     let table: (u64, u64, u64, u64) = (0, 0, 0, 0)
     let sections: Vec<(u64, u64, bool)> = [] // where each is in memory, its size, and whether it runs
     let signed = false
+    let found: Vec<inside.Part> = [] // what the file says about places inside sections
     let at = head
     for _ in 0..commands {
         if !inside.fits(d, at, 8) || at >= commands_end { break }
@@ -140,6 +141,7 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
                 0x2b => (inside.Kind.Signature, "library signatures"), _ => (inside.Kind.Notes, "linker hints"),
             }
             if cmd == 0x1d && len > 0 { signed = true }
+            if cmd == 0x29 { data_in_code(d, from, inside.within(d, from, len), big, mut found) }
             if cmd == 0x26 { starts = (from, inside.within(d, from, len)) }
             if len > 0 && !inside.fits(d, from, len) { beyond = true }
             parts.push(inside.Part { at: from, len, kind, name: label })
@@ -148,6 +150,8 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
             if name != "" { p.libraries.push(inside.Library { name, optional: cmd == 0x18 }) }
         } else if cmd == 0x1c {
             p.search.push(inside.text_at(d, at + inside.u32_at(d, at + 8, big), at + size))
+        } else if (cmd == 0x21 || cmd == 0x2c) && inside.u32_at(d, at + 16, big) != 0 {
+            found.push(inside.Part { at: inside.u32_at(d, at + 8, big), len: inside.u32_at(d, at + 12, big), kind: .Packed, name: "", detail: "encrypted, as in the App Store" })
         } else if cmd == 0x25 { p.system = "iOS" }
         else if cmd == 0x32 {
             p.system = match inside.u32_at(d, at + 8, big) { 1 => "macOS", 2 => "iOS", 3 => "tvOS", 4 => "watchOS", 6 => "macOS (from an iPad app)", 7 => "the iPhone simulator", 11 => "visionOS", _ => "macOS" }
@@ -161,6 +165,7 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     if table.3 > 0 { last = std.num.max(last, table.2 + table.3) }
     let all = inside.cover(move parts, d)
     for x in mut all { if x.kind == .Unknown && x.at >= last { x.kind = .Added } }
+    inside.overlay(mut all, move found)
     p.parts = all
     add_starts(d, starts, code_start, sections, mut p)
 
@@ -173,7 +178,16 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     p
 }
 
+/// Tables that lie between the instructions, as the linker wrote them down.
+fn data_in_code(d: [u8], at: u64, size: u64, big: bool, mut out: Vec<inside.Part>) {
+    for i in 0..size / 8 {
+        let entry = at + i * 8
+        out.push(inside.Part { at: inside.u32_at(d, entry, big), len: inside.u16_at(d, entry + 4, big), kind: .Data, name: "" })
+    }
+}
+
 fn kind_of(segment: str, name: str, flags: u64) -> inside.Kind {
+    if name == "__info_plist" { return .Resources }
     if segment == "__DWARF" || name.starts_with("__debug") { return .Debug }
     if name == "__unwind_info" || name == "__eh_frame" || name == "__gcc_except_tab" || name == "__compact_unwind" { return .Unwinding }
     let shape = flags & 255

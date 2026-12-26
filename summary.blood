@@ -14,6 +14,7 @@ pub fn read(path: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.En
     if p.memory > 1u64 << 47 { p.memory = 0 } // more than a processor can reach, so it's a broken number
     let runs = p.what != "object file" && p.what != "crash dump"
     inside.contents.look(d, mut p)
+    inside.packed.look(d, mut p)
     if !runs { p.cuts.clear() }
     if runs { empty_space(mut p) }
     let after = p.total(.Added)

@@ -2,7 +2,7 @@
 /// The programs are in `fixtures/`, and the numbers are what readelf, nm and llvm-readobj say about them.
 namespace inside_tests
 
-const FIXTURES: [str; 7] = ["linux", "linux-newer", "linux-stripped", "linux-ppc32", "windows.exe", "mac", "mac-universal"]
+const FIXTURES: [str; 12] = ["linux", "linux-newer", "linux-stripped", "linux-ppc32", "linux-packed", "linux-tables", "windows.exe", "packed.exe", "net.dll", "mac", "mac-universal", "mac-tables"]
 
 fn bytes_of(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/$name")? }
 
@@ -137,6 +137,95 @@ test "two builds are compared" {
     }
 }
 
+/// The only packed stretch, or an empty one at 0.
+fn packed(p: inside.Program) -> (u64, u64) {
+    let found: Vec<(u64, u64)> = [(x.at, x.len) for x in p.parts if x.kind == .Packed]
+    if found.len() == 1 { found[0] } else { (0, 0) }
+}
+
+fn is_near(a: u64, b: u64) -> bool { a <= b + 32 && b <= a + 32 }
+
+test "a packed windows program isn't called code, and carries things" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("packed.exe")?
+        let p = look("packed.exe", d)?
+        // The numbers are those that fixtures/make-packed.py prints.
+        let (at, len) = packed(p)
+        assert is_near(at, 3641) && is_near(at + len, 3641 + 5793)
+        assert p.total(.Loading) == 129 && p.total(.Resources) == 5176 && is_near(p.total(.Code), 3000)
+        assert p.absent.len() == 2 && p.absent[0].0 == ".text" && p.absent[0].1 == 0x3000
+        assert p.libraries.len() == 1 && p.libraries[0].name == "nothere.dll"
+        let all = inside.screen.carried(p)
+        assert all[0].name == "2 icons" && all[0].size == 3057 + 1128 && all[0].details == ["48×48 PNG", "16×16"]
+        assert size_of(p, "LEVELS") == 300 && size_of(p, "icon list") == 34
+        let text = inside.screen.show("packed.exe", d, p, inside.screen.Look {}, false)
+        assert text.contains("1.2.3.4") && text.contains("administrator") && text.contains("Guess:") && text.contains("7.96 of 8 bits")
+        assert inside.json.one("packed.exe", d, p, false).contains(r#""bits_per_byte":7.96"#)
+        let c = inside.compare.show("a", p, "b", p, inside.compare.between(d, p, d, p), inside.screen.Look {}, false)
+        assert c.contains("Packed") && c.contains("Resources")
+    }
+}
+
+test "a packed linux program without a list of sections" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("linux-packed")?
+        let p = look("linux-packed", d)?
+        let (at, len) = packed(p)
+        assert is_near(at, 4176) && at + len == d.len() && p.total(.Code) + p.total(.Packed) + 176 == d.len()
+    }
+}
+
+test "random tables in an ordinary program aren't packed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for f in FIXTURES {
+            let d = bytes_of(f)?
+            let p = look(f, d)?
+            assert (p.total(.Packed) > 0) == f.contains("packed")
+        }
+        // .NET keeps them among its code, and this one has 4096 random bytes there.
+        let d = bytes_of("net.dll")?
+        let p = look("net.dll", d)?
+        assert p.mixed && p.total(.Code) == 6596 && size_of(p, ".NET metadata") == 1204 && size_of(p, ".NET resources") == 604
+        assert p.total(.Debug) == 3004 && saves(p, "Debug information") == 3004
+    }
+}
+
+test "tables between instructions are data, where the file says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let p = look("linux-tables", bytes_of("linux-tables")?)?
+        assert p.total(.Code) == 16 && p.total(.Data) == 184 && size_of(p, ".text") == 200
+        let q = look("mac-tables", bytes_of("mac-tables")?)?
+        assert q.total(.Code) == 16 && q.total(.Data) == 160 && size_of(q, "__text") == 176
+    }
+}
+
+test "an encrypted mac program, as the file says" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("mac")?
+        let before = look("mac", d)?
+        // The command with the file's number is just as long as the one about encryption.
+        let at: u64 = 32
+        while inside.u32_at(d, at, false) != 0x1b { at += inside.u32_at(d, at + 4, false) }
+        let text = 0u64
+        for x in before.parts { if x.name == "__text" { text = x.at } }
+        for (i, value) in [(0u64, 0x2cu64), (8u64, text), (12u64, 200u64), (16u64, 1u64)] { d.put_u32_le(at + i, value.to_u32()) }
+        let p = look("mac", d)?
+        assert gap(p, d.len()) is .None
+        assert packed(p) == (text, 200) && p.total(.Code) == before.total(.Code) - 200
+        assert inside.screen.show("mac", d, p, inside.screen.Look {}, false).contains("the file says so")
+    }
+}
+
+fn part(at: u64, len: u64, kind: inside.Kind) -> inside.Part { inside.Part { at, len, kind, name: "x" } }
+
+test "stretches are laid over parts, each byte once" {
+    let parts: Vec<inside.Part> = [part(0, 10, .Headers), part(10, 20, .Code), part(30, 20, .Data)]
+    // Over the header, over an edge, over each other, and past the end.
+    inside.overlay(mut parts, [part(5, 10, .Resources), part(25, 10, .Loading), part(28, 4, .Notes), part(45, 100, .Resources)])
+    assert [(x.at, x.len) for x in parts] == [(0, 10), (10, 5), (15, 10), (25, 5), (30, 5), (35, 10), (45, 5)]
+    assert parts[1].kind == .Resources && parts[3].kind == .Loading && parts[4].kind == .Loading && parts[6].kind == .Resources
+}
+
 /// A line without its colours.
 fn plain(line: str) -> str {
     let parts = line.split("\u{1b}[")
@@ -256,7 +345,7 @@ test "a file with wrong numbers in it is still added up, or refused" (seed: u64)
                     x = x ^ x >> 7
                     x = x ^ x << 17
                     // Most of what steers the reading is near the start and the end.
-                    let near = match x % 4 { 0 => x / 4 % d.len(), 1 => d.len() - 1 - x / 4 % 2600, _ => x / 4 % 1200 }
+                    let near = match x % 4 { 0 => x / 4 % d.len(), 1 => d.len() - 1 - x / 4 % std.num.min(2600, d.len()), _ => x / 4 % 1200 }
                     let value: u8 = match x >> 40 & 3 { 0 => 0u8, 1 => 255u8, 2 => 127u8, _ => (x >> 48 & 255).to_u8() }
                     for i in near..std.num.min(near + (x >> 44 & 7) + 1, d.len()) { d[i] = value }
                 }
@@ -340,6 +429,7 @@ test "sizes read well" {
     assert inside.screen.bytes(0) == "0 B" && inside.screen.bytes(999) == "999 B" && inside.screen.bytes(1000) == "1.0 KB"
     assert inside.screen.bytes(102328) == "102 KB" && inside.screen.bytes(999499) == "999 KB" && inside.screen.bytes(999500) == "1.0 MB"
     assert inside.screen.commas(1234567) == "1,234,567" && inside.screen.commas(12) == "12"
+    assert inside.screen.plural("icon") == "icons" && inside.screen.plural("plug and play entry") == "plug and play entries" && inside.screen.plural("WAVE") == "WAVE"
     assert inside.screen.percent(1, 1000) == "<1%" && inside.screen.percent(999, 1000) == ">99%" && inside.screen.percent(5, 5) == "100%"
 }
 

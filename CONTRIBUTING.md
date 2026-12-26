@@ -8,7 +8,7 @@
 - Parts it calls unexplained and that you can explain.
 - Libraries that sign their name in a file, and names it doesn't make readable yet.
 
-Running, changing or taking apart programs is out of scope. Never guess: what the file doesn't say, the screen doesn't either.
+Running, changing or taking apart programs is out of scope. What the file doesn't say, the screen doesn't either. The one exception is what looks packed: that is measured, and the screen calls what follows from it a guess.
 
 ## Setup
 
@@ -16,6 +16,8 @@ You need Linux on x86-64, Clang 16 or newer, and Blood 0.0.23. `blood guide` exp
 
 - `model.blood`: what a program is made of, the same for every system.
 - `elf.blood`, `pe.blood`, `macho.blood`: read programs for Linux, Windows and Macs.
+- `resources.blood`: icons, imports and everything else a Windows header points to.
+- `packed.blood`: tells packed bytes from code.
 - `contents.blood`, `files.blood`: files, copies and empty stretches in the data.
 - `traces.blood`: libraries, crates, modules and tools that the file names.
 - `libraries.blood`: what it loads, and what's missing here.
@@ -31,12 +33,12 @@ blood check
 blood lint
 blood test
 blood build --release -o inside
-python3 .github/against-tools.py ./inside fixtures/linux* fixtures/mac* fixtures/windows.exe
+python3 .github/against-tools.py ./inside fixtures/linux* fixtures/mac* fixtures/*.exe fixtures/*.dll
 ```
 
 The last one needs `readelf`, `nm`, `strip` and LLVM's tools, and compares every section and function with what they say. Give it programs of your own too.
 
-`fixtures/make.sh` makes the small programs that the tests read, from `fixtures/src/tiny.c`.
+`fixtures/make.sh` makes the small programs that the tests read, from `fixtures/src`. `fixtures/make-packed.py` writes the ones that no linker makes.
 
 ## Pull requests
 

@@ -1,0 +1,184 @@
+/// Reads what a Windows program carries along: icons, pictures, its version and so on, each with its own size.
+namespace inside.pe
+
+/// Damaged files can claim any number of them.
+const MOST_RESOURCES: u64 = 65536
+
+/// Lists every resource. They're in a tree: kinds, then names, then languages.
+fn resources(d: [u8], secs: Vec<Section>, root: u64, mut out: Vec<inside.Part>) {
+    let steps: u64 = 0
+    for i in 0..entries(d, root) {
+        let kind = root + 16 + i * 8
+        let id = inside.u32_at(d, kind, false)
+        let name = resource_name(d, root, id)
+        let names = inside.u32_at(d, kind + 4, false)
+        if names < 0x80000000 { continue }
+        let second = root + (names & 0x7fffffff)
+        for j in 0..entries(d, second) {
+            let languages = inside.u32_at(d, second + 16 + j * 8 + 4, false)
+            if languages < 0x80000000 { resource(d, secs, root + languages, id, name, mut out); continue }
+            let third = root + (languages & 0x7fffffff)
+            for k in 0..entries(d, third) {
+                steps += 1
+                if steps > MOST_RESOURCES { return }
+                let to = inside.u32_at(d, third + 16 + k * 8 + 4, false)
+                if to < 0x80000000 { resource(d, secs, root + to, id, name, mut out) }
+            }
+            steps += 1
+            if steps > MOST_RESOURCES { return }
+        }
+    }
+}
+
+/// How many entries a list has that are really in the file.
+fn entries(d: [u8], at: u64) -> u64 {
+    std.num.min(inside.u16_at(d, at + 12, false) + inside.u16_at(d, at + 14, false), inside.within(d, at.saturating_add(16), std.u32.MAX.to_u64()) / 8)
+}
+
+fn resource(d: [u8], secs: Vec<Section>, entry: u64, id: u64, name: str, mut out: Vec<inside.Part>) {
+    let at = place(d, secs, inside.u32_at(d, entry, false))
+    let len = inside.within(d, at, inside.u32_at(d, entry + 4, false))
+    if len == 0 { return }
+    out.push(inside.Part { at, len, kind: .Resources, name: name.clone(), detail: detail(d, at, len, id) })
+}
+
+fn resource_name(d: [u8], root: u64, id: u64) -> str {
+    if id >= 0x80000000 {
+        let at = root + (id & 0x7fffffff)
+        let text = std.bytes.Bytes.new()
+        for i in 0..std.num.min(inside.u16_at(d, at, false), 40) {
+            let c = inside.u16_at(d, at + 2 + i * 2, false)
+            text.push_byte(if c >= 32 && c < 127 { c.to_u8() } else { '?' })
+        }
+        return if text.len() == 0 { "unnamed" } else { std.text.from_utf8_lossy(text) }
+    }
+    match id {
+        1 => "cursor", 2 => "picture", 3 => "icon", 4 => "menu", 5 => "window", 6 => "text table", 7 => "font list", 8 => "font", 9 => "shortcut table",
+        10 => "data file", 11 => "message table", 12 => "cursor list", 14 => "icon list", 16 => "version", 17 => "header name", 19 => "plug and play entry", 21 => "moving cursor", 22 => "moving icon",
+        23 => "web page", 24 => "manifest", 241 => "toolbar", _ => "type $id",
+    }
+}
+
+/// What's cheap to say about one resource.
+fn detail(d: [u8], at: u64, len: u64, id: u64) -> str {
+    if id == 16 {
+        if inside.u32_at(d, at + 40, false) != 0xfeef04bd { return "" }
+        return "${inside.u16_at(d, at + 50, false)}.${inside.u16_at(d, at + 48, false)}.${inside.u16_at(d, at + 54, false)}.${inside.u16_at(d, at + 52, false)}"
+    }
+    if id == 24 {
+        let end = at + len
+        if std.bytes.find(d, at, end, b"\"requireAdministrator\"") < end { return "asks to run as administrator" }
+        return ""
+    }
+    let known = inside.files.picture(d, at)
+    if known != "" { return known }
+    if id == 1 || id == 2 || id == 3 {
+        let head = if id == 1 { at + 4 } else { at } // a cursor starts with the place it points with
+        if inside.u32_at(d, head, false) < 40 { return "" }
+        let height = inside.u32_at(d, head + 8, false)
+        if height > 0x7fffffff { height = 0x100000000 - height } // upside down
+        // Icons and cursors have a second picture below, for what's see-through.
+        if id != 2 { height = height / 2 }
+        return "${inside.u32_at(d, head + 4, false)}×$height"
+    }
+    if len >= 32 && inside.files.starts(d, at) {
+        let (size, what) = inside.files.known(d, at)
+        if size >= 32 { return what }
+    }
+    if inside.u16_at(d, at, true) == 0x4d5a { "Windows program" } else { "" }
+}
+
+// ---- everything else the header points to ----
+
+/// Tables that Windows reads, wherever they lie.
+fn tables_of(d: [u8], secs: Vec<Section>, table_at: u64, tables: u64, wide: bool, mut parts: Vec<inside.Part>) {
+    let found: Vec<inside.Part> = []
+    if tables > 12 { found.push(table(d, secs, table_at, 12, .Loading, "import addresses")) }
+    inside.overlay(mut parts, move found)
+
+    found = []
+    for (i, label, kind) in [(0u64, "exports", inside.Kind.Loading), (1u64, "imports", inside.Kind.Loading), (2u64, "resource index", inside.Kind.Resources), (3u64, "function table", inside.Kind.Unwinding),
+        (5u64, "relocations", inside.Kind.Loading), (6u64, "debug directory", inside.Kind.Notes), (9u64, "thread storage", inside.Kind.Loading), (10u64, "load configuration", inside.Kind.Loading),
+        (13u64, "delayed imports", inside.Kind.Loading), (14u64, ".NET header", inside.Kind.Loading)] {
+        if i < tables { found.push(table(d, secs, table_at, i, kind, label)) }
+    }
+    if tables > 1 { import_tables(d, secs, inside.u32_at(d, table_at + 8, false), wide, mut found) }
+    inside.overlay(mut parts, move found)
+
+    found = []
+    if tables > 2 && inside.u32_at(d, table_at + 16, false) > 0 && inside.u32_at(d, table_at + 20, false) > 0 { resources(d, secs, place(d, secs, inside.u32_at(d, table_at + 16, false)), mut found) }
+    if tables > 6 { debug_records(d, table(d, secs, table_at, 6, .Notes, ""), mut found) }
+    if tables > 14 && inside.u32_at(d, table_at + 14 * 8, false) > 0 {
+        let net = place(d, secs, inside.u32_at(d, table_at + 14 * 8, false))
+        found.push(table(d, secs, net + 8, 0, .Data, ".NET metadata"))
+        found.push(table(d, secs, net + 24, 0, .Resources, ".NET resources"))
+        found.push(table(d, secs, net + 32, 0, .Signature, ".NET signature"))
+    }
+    inside.overlay(mut parts, move found)
+}
+
+/// One entry of a list of places and sizes.
+fn table(d: [u8], secs: Vec<Section>, list: u64, i: u64, kind: inside.Kind, name: str) -> inside.Part {
+    let addr = inside.u32_at(d, list + i * 8, false)
+    let at = if addr == 0 { d.len() } else { place(d, secs, addr) }
+    inside.Part { at, len: inside.within(d, at, inside.u32_at(d, list + i * 8 + 4, false)), kind, name: name.clone() }
+}
+
+/// The header only says where the list of libraries is. The names of what's wanted from each are somewhere else.
+fn import_tables(d: [u8], secs: Vec<Section>, addr: u64, wide: bool, mut out: Vec<inside.Part>) {
+    if addr == 0 { return }
+    let each: u64 = if wide { 8 } else { 4 }
+    let bits: Vec<(u64, u64)> = []
+    let at = place(d, secs, addr)
+    let count: u64 = 0
+    while inside.fits(d, at, 20) && count < 65536 {
+        count += 1
+        let names = inside.u32_at(d, at, false)
+        let library = inside.u32_at(d, at + 12, false)
+        let filled = inside.u32_at(d, at + 16, false)
+        bits.push((at, at + 20))
+        at += 20
+        if library == 0 { break }
+        let text = place(d, secs, library)
+        bits.push((text, inside.text_end(d, text, d.len()) + 1))
+        for list in [names, filled] {
+            if list == 0 { continue }
+            let from = place(d, secs, list)
+            let i = from
+            while inside.fits(d, i, each) && count < 65536 {
+                let to = inside.u32_at(d, i, false)
+                let numbered = if wide { inside.u32_at(d, i + 4, false) != 0 } else { to >= 0x80000000 }
+                i += each
+                if to == 0 && !numbered { break }
+                count += 1
+                if numbered || (list == filled && names != 0) { continue }
+                // Two bytes for a guess where it is, then the name.
+                let name = place(d, secs, to)
+                if inside.fits(d, name, 3) { bits.push((name, inside.text_end(d, name + 2, d.len()) + 1)) }
+            }
+            bits.push((from, i))
+        }
+    }
+    bits.sort_by() { a, b => a.0.cmp(b.0) }
+    let from: u64 = 0
+    let to: u64 = 0
+    for (a, b) in bits {
+        if to > 0 && (a <= to || (a - to < 16 && a <= d.len() && inside.is_blank(d[to..a]))) { to = std.num.max(to, b); continue }
+        if to > from { out.push(inside.Part { at: from, len: inside.within(d, from, to - from), kind: .Loading, name: "imports" }) }
+        from = a
+        to = b
+    }
+    if to > from { out.push(inside.Part { at: from, len: inside.within(d, from, to - from), kind: .Loading, name: "imports" }) }
+}
+
+/// What the build tools left for a debugger, and sometimes all of the debug information.
+fn debug_records(d: [u8], list: inside.Part, mut out: Vec<inside.Part>) {
+    for i in 0..std.num.min(list.len / 28, 64) {
+        let at = list.at + i * 28
+        let from = inside.u32_at(d, at + 24, false)
+        let len = inside.within(d, from, inside.u32_at(d, at + 16, false))
+        if from == 0 || len == 0 { continue }
+        let whole = inside.u32_at(d, at + 12, false) == 17
+        out.push(inside.Part { at: from, len, kind: if whole { .Debug } else { .Notes }, name: if whole { "debug information" } else { "debug records" } })
+    }
+}

@@ -12,7 +12,7 @@ pub const RED: (u64, u64, u64) = (178, 42, 38)
 
 pub fn color(k: inside.Kind) -> (u64, u64, u64) {
     match k {
-        .Code => (44, 74, 107), .Data => (38, 94, 98), .Embedded => (84, 72, 124), .Resources => (108, 72, 116), .Loading => (62, 82, 98), .Unwinding => (54, 68, 82),
+        .Code => (44, 74, 107), .Packed => (96, 98, 38), .Data => (38, 94, 98), .Embedded => (84, 72, 124), .Resources => (108, 72, 116), .Loading => (62, 82, 98), .Unwinding => (54, 68, 82),
         .Names => (120, 76, 60), .Debug => (120, 60, 54), .Notes => (88, 80, 72), .Headers => (70, 74, 82), .Signature => (60, 92, 74), .Added => (128, 96, 44), .Padding => (52, 54, 58), .Unknown => (140, 60, 112),
     }
 }
@@ -44,6 +44,13 @@ fn boxes(d: [u8], p: inside.Program) -> Vec<Box> {
             }
             // Slightly different shades keep neighbours apart.
             for i in 0..inner.len() { if inner[i].color != RED { inner[i].color = shade(tint, i % 4) } }
+        }
+        if k == .Resources && size >= p.size / 50 {
+            for r in inside.screen.carried(p) {
+                if r.size > left || r.size < p.size / 150 { continue }
+                left -= r.size
+                inner.push(Box { name: r.name.clone(), size: r.size, color: shade(tint, inner.len() % 4) })
+            }
         }
         let name = if k == .Code && inner.len() > 0 { "other code" } else { std.text.ascii_lower_str(inside.screen.label(k)) }
         if left > 0 { inner.push(Box { name, size: left, color: tint }) }

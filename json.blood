@@ -1,7 +1,10 @@
 /// The same facts for scripts and agents. Sizes are in bytes.
 namespace inside.json
 
-@derive(std.Json) struct PartOut { at: u64, size: u64, kind: str, name: str }
+@derive(std.Json) struct PartOut { at: u64, size: u64, kind: str, name: str, detail: str }
+/// `bits_per_byte` is measured; 8 is the most there can be. It's 0 where the file itself says that it's encrypted.
+@derive(Copy, std.Json) struct PackedOut { at: u64, size: u64, bits_per_byte: f64, declared: bool }
+@derive(std.Json) struct AbsentOut { name: str, memory: u64 }
 @derive(std.Json) struct KindOut { kind: str, size: u64, parts: Vec<str> }
 @derive(std.Json) struct NamedOut { name: str, size: u64, address: u64 }
 @derive(std.Json) struct OwnerOut { name: str, size: u64, functions: u64 }
@@ -12,7 +15,7 @@ namespace inside.json
 
 @derive(std.Json) struct ProgramOut {
     path: str, size: u64, format: str, system: str, machine: str, what: str, stripped: bool, memory: u64
-    kinds: Vec<KindOut>, parts: Vec<PartOut>, function_count: u64, functions: Vec<NamedOut>, data: Vec<NamedOut>, code_from: Vec<OwnerOut>
+    kinds: Vec<KindOut>, parts: Vec<PartOut>, packed: Vec<PackedOut>, absent: Vec<AbsentOut>, function_count: u64, functions: Vec<NamedOut>, data: Vec<NamedOut>, code_from: Vec<OwnerOut>
     libraries: Vec<LibraryOut>, also_missing: Vec<str>, loaded: u64, could_go: Vec<CutOut>, named_inside: Vec<TraceOut>, remarks: Vec<str>
 }
 
@@ -32,7 +35,7 @@ const MOST: u64 = 100
 
 fn word(k: inside.Kind) -> str {
     match k {
-        .Code => "code", .Data => "data", .Embedded => "embedded", .Resources => "resources", .Loading => "loading", .Unwinding => "unwinding", .Names => "names", .Debug => "debug",
+        .Code => "code", .Packed => "packed", .Data => "data", .Embedded => "embedded", .Resources => "resources", .Loading => "loading", .Unwinding => "unwinding", .Names => "names", .Debug => "debug",
         .Notes => "notes", .Headers => "headers", .Signature => "signature", .Added => "added", .Padding => "padding", .Unknown => "unexplained",
     }
 }
@@ -48,7 +51,9 @@ pub fn one(path: str, d: [u8], p: inside.Program, all: bool) -> str {
     let out = ProgramOut {
         path: path.clone(), size: p.size, format: p.format.clone(), system: p.system.clone(), machine: p.machine.clone(), what: p.what.clone(), stripped: p.stripped, memory: p.memory
         kinds: kinds_of(p)
-        parts: [PartOut { at: x.at, size: x.len, kind: word(x.kind), name: x.name.clone() } for x in p.parts]
+        parts: [PartOut { at: x.at, size: x.len, kind: word(x.kind), name: x.name.clone(), detail: x.detail.clone() } for x in p.parts]
+        packed: [packed_out(d, x) for x in p.parts if x.kind == .Packed]
+        absent: [AbsentOut { name: a.0.clone(), memory: a.1 } for a in p.absent]
         function_count: count
         functions: named(d, inside.summary.biggest(p, true, most))
         data: named(d, inside.summary.biggest(p, false, most))
@@ -60,6 +65,11 @@ pub fn one(path: str, d: [u8], p: inside.Program, all: bool) -> str {
         remarks: p.remarks.clone()
     }
     "${std.json.encode(out)}\n"
+}
+
+fn packed_out(d: [u8], x: inside.Part) -> PackedOut {
+    let declared = x.detail != ""
+    PackedOut { at: x.at, size: x.len, bits_per_byte: if declared { 0.0 } else { inside.packed.bits(d, [(x.at, x.len)]).to_f64() / 100.0 }, declared }
 }
 
 fn found(p: inside.Presence) -> Option<bool> { match p { .Here => .Some(true), .Missing => .Some(false), .Unchecked => .None } }

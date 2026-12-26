@@ -3,7 +3,7 @@ namespace inside
 
 /// What a part of the file is for.
 @derive(Copy, Eq)
-pub enum Kind { Code, Data, Embedded, Resources, Loading, Unwinding, Names, Debug, Notes, Headers, Signature, Added, Padding, Unknown }
+pub enum Kind { Code, Packed, Data, Embedded, Resources, Loading, Unwinding, Names, Debug, Notes, Headers, Signature, Added, Padding, Unknown }
 
 /// A stretch of the file. A program's parts never overlap, and together they are the whole file.
 pub struct Part {
@@ -13,6 +13,8 @@ pub struct Part {
     name: str
     /// Whether the system fills some of it in when the program starts, so what's in the file isn't what the program sees.
     unfinished: bool = false
+    /// What more can be said about it, such as how big a picture is.
+    detail: str = ""
 }
 
 /// A function, or a named piece of data. Its name stays in the file, at `name_at`; without one, `name_len` is 0.
@@ -51,6 +53,12 @@ pub struct Program {
     search: Vec<str> = []
     /// Memory it sets aside when it starts, which takes no space in the file.
     memory: u64 = 0
+    /// Parts that should have code or data in the file and have none, with the memory they take. Something has to
+    /// fill them when the program starts.
+    absent: Vec<(str, u64)> = []
+    /// Whether its code has tables in between that the file doesn't point out, as in .NET. Then nothing can be told
+    /// by measuring it.
+    mixed: bool = false
     cuts: Vec<Cut> = []
     /// The stretch that functions, libraries and cuts are about: all of it, or one processor's part of a universal file.
     from: u64 = 0
@@ -139,10 +147,10 @@ pub fn cover(move found: Vec<Part>, d: [u8]) -> Vec<Part> {
     for p in move found {
         let end = p.at.saturating_add(p.len)
         if end > d.len() { end = d.len() }
-        if end <= at || p.at >= d.len() { continue }
+        if p.len == 0 || end <= at || p.at >= d.len() { continue }
         if p.at > at { between(mut out, at, p.at, d) }
         let start = std.num.max(at, p.at)
-        out.push(Part { at: start, len: end - start, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished })
+        out.push(Part { at: start, len: end - start, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished, detail: p.detail.clone() })
         at = end
     }
     if at < d.len() { between(mut out, at, d.len(), d) }
@@ -171,25 +179,44 @@ pub fn run_of(d: [u8], from: u64) -> u64 {
     at - from
 }
 
-/// Gives a stretch inside other parts a kind and name of its own. Only parts of kind `inside` are cut.
-pub fn carve(mut parts: Vec<Part>, at: u64, len: u64, from: Kind, kind: Kind, name: str) {
-    if len == 0 { return }
-    let end = at.saturating_add(len)
-    let out: Vec<Part> = []
+/// Lays stretches over the parts. What the file says about a stretch counts for more than the section around it.
+/// Where two of them overlap, the first one stays.
+pub fn overlay(mut parts: Vec<Part>, move found: Vec<Part>) {
+    if found.len() == 0 { return }
+    found.sort_by() { a, b => if a.at == b.at { b.len.cmp(a.len) } else { a.at.cmp(b.at) } }
+    let out: Vec<Part> = Vec.with_capacity(parts.len() + found.len() * 2)
+    let i: u64 = 0
     for p in parts {
-        let p_end = p.at + p.len
-        if p.kind != from || end <= p.at || at >= p_end {
-            out.push(p.clone())
-            continue
+        let at = p.at
+        let end = p.at + p.len
+        while i < found.len() && found[i].at < end {
+            let f = found[i]
+            let from = std.num.max(at, f.at)
+            let to = std.num.min(end, f.at.saturating_add(f.len))
+            if to > from && covers(f.kind, p.kind) {
+                if from > at { out.push(piece(p, at, from)) }
+                out.push(Part { at: from, len: to - from, kind: f.kind, name: if f.name == "" { p.name.clone() } else { f.name.clone() }, detail: f.detail.clone() })
+                at = to
+            }
+            if f.at.saturating_add(f.len) > end { break } // it goes on in the next part
+            i += 1
         }
-        let a = std.num.max(at, p.at)
-        let b = std.num.min(end, p_end)
-        if a > p.at { out.push(Part { at: p.at, len: a - p.at, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished }) }
-        out.push(Part { at: a, len: b - a, kind, name: name.clone() })
-        if b < p_end { out.push(Part { at: b, len: p_end - b, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished }) }
+        if at < end { out.push(piece(p, at, end)) }
     }
     parts = out
 }
+
+/// What's already known to be something of its own stays that, and so does a section that's all of that kind.
+fn covers(new: Kind, old: Kind) -> bool {
+    match old {
+        .Code | .Data | .Unknown => true,
+        .Resources | .Padding => new == .Resources || new == .Packed,
+        .Loading | .Unwinding | .Notes => new != old,
+        _ => false,
+    }
+}
+
+fn piece(p: Part, from: u64, to: u64) -> Part { Part { at: from, len: to - from, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished, detail: p.detail.clone() } }
 
 /// Puts symbols in order, and keeps one for each address: one with a name if there is one, then the longest.
 pub fn tidy(move all: Vec<Symbol>, size: u64) -> Vec<Symbol> {
