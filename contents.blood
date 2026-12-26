@@ -5,9 +5,9 @@ namespace inside.contents
 @derive(Copy) struct Mark { at: u64, file: bool }
 
 /// A stretch of data, and what was found in it.
-struct Look { marks: Vec<Mark>, zeros: u64 }
+struct Look { marks: Vec<Mark>, zeros: Vec<(u64, u64)> }
 
-@derive(Copy) struct Range { from: u64, to: u64 }
+@derive(Copy) struct Range { from: u64, to: u64, unfinished: bool, counts: bool }
 
 /// Copies shorter than this are left alone: small tables and texts are often alike by chance.
 const LEAST_COPY: u64 = 1024
@@ -20,24 +20,25 @@ pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
     let ranges: Vec<Range> = []
     let sum: u64 = 0
     for x in p.parts {
-        let data = x.kind == .Data || x.kind == .Resources || x.kind == .Added || x.kind == .Unknown
+        let data = x.kind == .Data || x.kind == .Resources || x.kind == .Unknown
         if !data || x.len < 64 { continue }
         sum += x.len
         let from = x.at
         while from < x.at + x.len {
             let to = std.num.min(from + CHUNK, x.at + x.len)
-            ranges.push(Range { from, to })
+            ranges.push(Range { from, to, unfinished: x.unfinished, counts: x.at >= p.from && x.at < p.to })
             from = to
         }
     }
     if sum == 0 { return }
     let found: Vec<Look> = if sum > CHUNK { std.tasks.par_map_dynamic(ranges, 1) { r => look_in(d, r) } } else { ranges.map() { r => look_in(d, r) } }
-    let zeros: u64 = 0
+    let empty: Vec<(u64, u64)> = []
     let files: Vec<inside.Part> = []
     let end: u64 = 0
     let no_zip = false // looking for the end of one takes a while, so only once in vain
-    for l in found {
-        zeros += l.zeros
+    for i in 0..found.len() {
+        let l = found[i]
+        if ranges[i].counts { for z in l.zeros { empty.push(z) } }
         for m in l.marks {
             if !m.file || m.at < end { continue }
             if no_zip && d[m.at] == 'P' { continue }
@@ -50,8 +51,12 @@ pub fn look(d: [u8], mut p: inside.Program) needs { std.tasks.Tasks } {
     }
     let copied = copies(d, found, ranges, sum)
     if files.len() > 0 { p.parts = place(p.parts, files) }
-    if copied >= LEAST_COPY { p.cuts.push(inside.Cut { what: "Repeated data", why: "the same bytes, stored more than once", how: "rebuild", saves: copied }) }
-    if zeros >= LEAST_ZEROS { p.cuts.push(inside.Cut { what: "Runs of zeros", why: "empty tables, stored in full", how: "rebuild", saves: zeros }) }
+    if copied >= LEAST_COPY { p.cuts.push(inside.Cut { what: "Repeated data", why: "the same bytes, more than once", how: "rebuild", saves: copied }) }
+    // On a Mac some places that get filled in look just as empty, and which ones isn't looked at.
+    if p.format == "ELF" && empty.len() > 0 { empty = inside.elf.really_empty(d, empty) } else if p.format == "Mach-O" { empty.clear() }
+    let zeros: u64 = 0
+    for (from, to) in empty { zeros += to - from }
+    if zeros >= LEAST_ZEROS { p.cuts.push(inside.Cut { what: "Runs of zeros", why: "long empty stretches", how: "rebuild", saves: zeros }) }
 }
 
 /// Cuts files out of the parts they are in. A file that isn't inside one part is left alone.
@@ -64,7 +69,7 @@ fn place(parts: Vec<inside.Part>, files: Vec<inside.Part>) -> Vec<inside.Part> {
         while i < files.len() && files[i].at < end {
             let f = files[i]
             if f.at >= at && f.at + f.len <= end {
-                if f.at > at { out.push(inside.Part { at, len: f.at - at, kind: p.kind, name: p.name.clone() }) }
+                if f.at > at { out.push(inside.Part { at, len: f.at - at, kind: p.kind, name: p.name.clone(), unfinished: p.unfinished }) }
                 out.push(f.clone())
                 at = f.at + f.len
             }
@@ -80,7 +85,7 @@ fn place(parts: Vec<inside.Part>, files: Vec<inside.Part>) -> Vec<inside.Part> {
 /// Goes through a stretch 32 bytes at a time.
 fn look_in(d: [u8], r: Range) -> Look {
     let marks: Vec<Mark> = []
-    let zeros: u64 = 0
+    let zeros: Vec<(u64, u64)> = []
     let run: u64 = 0
     let at = r.from
     let one = std.simd.u8x32.splat(1u8)
@@ -95,7 +100,7 @@ fn look_in(d: [u8], r: Range) -> Look {
             at += 32
             continue
         }
-        if run >= LEAST_ZEROS { zeros += run }
+        if run >= LEAST_ZEROS { zeros.push((at - run, at)) }
         run = 0
         // The first two bytes of the kinds of file it knows.
         let starts = (is(a, 0x89u8) & is(b, 'P')) | (is(a, 0xffu8) & is(b, 0xd8u8)) | (is(a, 'G') & is(b, 'I')) | (is(a, 'R') & is(b, 'I'))
@@ -117,7 +122,7 @@ fn look_in(d: [u8], r: Range) -> Look {
         }
         at += 32
     }
-    if run >= LEAST_ZEROS { zeros += run }
+    if run >= LEAST_ZEROS { zeros.push((at - run, at)) }
     Look { marks, zeros }
 }
 
@@ -129,6 +134,8 @@ fn copies(d: [u8], found: Vec<Look>, ranges: Vec<Range>, sum: u64) -> u64 {
     let total: u64 = 0
     let done: u64 = 0
     for i in 0..found.len() {
+        // The same bytes can end up different there.
+        if ranges[i].unfinished || !ranges[i].counts { continue }
         let limit = ranges[i].to
         for m in found[i].marks {
             if m.file || m.at < done || m.at + 16 > d.len() { continue }

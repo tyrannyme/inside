@@ -20,7 +20,7 @@ pub fn known(d: [u8], at: u64) -> (u64, str) {
         0x00010000 => (font(d, at), "font"),
         0x0061736d => (wasm(d, at), "WebAssembly program"),
         0x53514c69 => (sqlite(d, at), "SQLite database"),
-        0x28b52ffd => (zstd(d, at), "Zstandard archive"),
+        0x28b52ffd => (zstd(d, at), "Zstandard file"),
         0x4f676753 => (ogg(d, at), "Ogg sound"),
         0x504b0304 => (zip(d, at), "ZIP archive"),
         0x7f454c46 => (elf(d, at), "Linux program"),

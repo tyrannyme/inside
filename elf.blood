@@ -170,6 +170,8 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     let debug: u64 = 0
     let names: u64 = 0
     let notes: u64 = 0
+    let packed: u64 = 0
+    let note_names: Vec<str> = []
     let beyond = h.sections > d.len() || h.segments > d.len()
     if h.sections > 0 && h.sections < d.len() && secs.len() < h.section_count { beyond = true }
     let last = std.num.max(h.sections.saturating_add(h.section_size.saturating_mul(h.section_count)), h.header_size)
@@ -182,10 +184,10 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
         if end > d.len() { beyond = true }
         last = std.num.max(last, end)
         let kind = kind_of(s, i, secs, h)
-        parts.push(inside.Part { at: s.at, len: s.size, kind, name: s.name.clone() })
+        parts.push(inside.Part { at: s.at, len: s.size, kind, name: s.name.clone(), unfinished: s.flags & WRITE != 0 })
         let here = inside.within(d, s.at, s.size)
         if s.flags & LOADED == 0 {
-            if kind == .Debug { debug = debug.saturating_add(here) } else if kind == .Names { names = names.saturating_add(here) } else if kind == .Notes { notes = notes.saturating_add(here) }
+            if s.name == ".gnu_debugdata" { packed = here } else if kind == .Debug { debug = debug.saturating_add(here) } else if kind == .Names { names = names.saturating_add(here) } else if kind == .Notes { notes = notes.saturating_add(here); note_names.push(s.name.clone()) }
         }
     }
     for s in segs {
@@ -221,7 +223,8 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     if h.type == PROGRAM || h.type == SHARED {
         if debug > 0 { p.cuts.push(inside.Cut { what: "Debug information", why: "only for debugging", how: "strip -g", saves: debug }) }
         if names > 0 { p.cuts.push(inside.Cut { what: "Names", why: "only for debugging", how: "strip", saves: names }) }
-        if notes > 0 { p.cuts.push(inside.Cut { what: "Build notes", why: "left by the tools that built it", how: "objcopy -R", saves: notes }) }
+        if notes > 0 { p.cuts.push(inside.Cut { what: "Build notes", why: "left by the build tools", how: "objcopy -R ${std.text.join(note_names, " -R ")}", saves: notes }) }
+        if packed > 0 { p.cuts.push(inside.Cut { what: "Compressed names", why: "only for debugging", how: "objcopy -R .gnu_debugdata", saves: packed }) }
     }
     p
 }
@@ -234,7 +237,7 @@ fn has(secs: Vec<Section>, name: str) -> bool {
 fn kind_of(s: Section, i: u64, secs: Vec<Section>, h: Header) -> inside.Kind {
     let n = s.name
     let loaded = s.flags & LOADED != 0
-    if n.starts_with(".debug") || n.starts_with(".zdebug") || n.starts_with(".stab") || n == ".gdb_index" || n.starts_with(".gnu_debug") { return .Debug }
+    if n.starts_with(".debug") || n.starts_with(".zdebug") || n.starts_with(".stab") || n == ".gdb_index" || n == ".gnu_debugdata" { return .Debug }
     if s.type == SYMTAB || s.type == 18 { return .Names }
     if s.type == STRTAB && !loaded {
         for t in secs { if t.type == SYMTAB && t.link == i { return .Names } }
@@ -271,11 +274,11 @@ fn symbols(d: [u8], h: Header, secs: Vec<Section>, segs: Vec<Segment>) -> Vec<in
             let at = s.at + i * each
             let info = d[at + (if h.wide { 4u64 } else { 12u64 })]
             let type = info & 15
-            if type != 2 && type != 1 && type != 10 { continue }
+            if type != 2 && type != 1 && type != 10 && type != 0 { continue }
             let size = if h.wide { inside.u64_at(d, at + 16, h.big) } else { inside.u32_at(d, at + 8, h.big) }
             let home = inside.u16_at(d, at + (if h.wide { 6u64 } else { 14u64 }), h.big)
             if size == 0 || home == 0 || home >= secs.len() || secs[home].type == NOBITS { continue }
-            if h.type == OBJECT { continue }
+            if h.type == OBJECT || (type == 0 && secs[home].flags & RUNS == 0) { continue } // assembly may leave the type out
             let addr = if h.wide { inside.u64_at(d, at + 8, h.big) } else { inside.u32_at(d, at + 4, h.big) }
             if type != 1 && h.machine == 40 { addr = addr & 0xfffffffe }
             let name_at = names.saturating_add(inside.u32_at(d, at, h.big))
@@ -284,7 +287,7 @@ fn symbols(d: [u8], h: Header, secs: Vec<Section>, segs: Vec<Segment>) -> Vec<in
     }
     // The dynamic names of a file without sections could be counted from its hash table; nobody has needed that yet.
     if !named { unnamed(d, h, secs, segs, mut out) }
-    inside.tidy(move out)
+    inside.tidy(move out, d.len())
 }
 
 /// Adds the functions that the unwinding table lists.
@@ -342,6 +345,27 @@ fn encoding_at(d: [u8], entry: u64, h: Header) -> u64 {
         }
     }
     0
+}
+
+/// Leaves out the stretches where the system fills something in when the program starts. They look empty, but aren't.
+pub fn really_empty(d: [u8], runs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let h = header(d)
+    let segs = segments(d, h)
+    let secs = sections(d, h)
+    let filled: Vec<bool> = [false for _ in runs]
+    for s in secs {
+        if s.flags & LOADED == 0 || (s.type != RELA && s.type != REL) { continue }
+        let each: u64 = if h.wide { if s.type == RELA { 24 } else { 16 } } else if s.type == RELA { 12 } else { 8 }
+        for i in 0..count_of(d, s.at, each, s.size / each) {
+            let at = place(d, segs, word(d, s.at + i * each, h))
+            // The last run that starts before it.
+            let from: u64 = 0
+            let to = runs.len()
+            while from < to { let mid = (from + to) / 2; if runs[mid].0 <= at { from = mid + 1 } else { to = mid } }
+            if from > 0 && at < runs[from - 1].1 { filled[from - 1] = true }
+        }
+    }
+    [runs[i] for i in 0..runs.len() if !filled[i]]
 }
 
 /// Which system it's for, when something in it says so.

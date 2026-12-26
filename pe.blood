@@ -102,9 +102,9 @@ pub fn read(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
 
     let found: Vec<inside.Symbol> = []
     let named = old_symbols(d, secs, old_names, old_count, mut found)
-    if tables > 0 { exports(d, secs, inside.u32_at(d, table_at, false), inside.u32_at(d, table_at + 4, false), mut found) }
+    if tables > 0 { exports(d, secs, inside.u32_at(d, table_at, false), mut found) }
     if tables > 3 { unwinding(d, secs, inside.u32_at(d, table_at + 24, false), inside.u32_at(d, table_at + 28, false), machine, mut found) }
-    p.symbols = sized(move found, secs)
+    p.symbols = sized(move found, secs, d.len())
     p.stripped = !named
 
     if beyond { p.remarks.push("It's cut short or damaged: parts it lists are outside the file.") }
@@ -150,7 +150,8 @@ fn old_symbols(d: [u8], secs: Vec<Section>, table: u64, count: u64, mut out: Vec
         i += 1 + inside.u8_at(d, at + 17)
         let home = inside.u16_at(d, at + 12, false)
         let class = d[at + 16]
-        if home == 0 || home > secs.len() || (class != 2 && class != 3) { continue }
+        // How big data is can't be told from where the next name is: most data has no name.
+        if home == 0 || home > secs.len() || (class != 2 && class != 3) || secs[home - 1].flags & 0x20000000 == 0 { continue }
         let name_at = at
         let end = at + 8
         if inside.u32_at(d, at, false) == 0 { name_at = texts.saturating_add(inside.u32_at(d, at + 4, false)); end = d.len() }
@@ -158,12 +159,12 @@ fn old_symbols(d: [u8], secs: Vec<Section>, table: u64, count: u64, mut out: Vec
         // `.text` and such are sections, not names of anything in them.
         if len == 0 || d[std.num.min(name_at, d.len() - 1)] == '.' { continue }
         any = true
-        out.push(inside.Symbol { addr: secs[home - 1].addr + inside.u32_at(d, at + 8, false), size: 0, name_at, name_len: len, code: secs[home - 1].flags & 0x20000000 != 0 })
+        out.push(inside.Symbol { addr: secs[home - 1].addr + inside.u32_at(d, at + 8, false), size: 0, name_at, name_len: len, code: true })
     }
     any
 }
 
-fn exports(d: [u8], secs: Vec<Section>, addr: u64, size: u64, mut out: Vec<inside.Symbol>) {
+fn exports(d: [u8], secs: Vec<Section>, addr: u64, mut out: Vec<inside.Symbol>) {
     if addr == 0 { return }
     let at = place(d, secs, addr)
     let count = inside.u32_at(d, at + 24, false)
@@ -173,9 +174,9 @@ fn exports(d: [u8], secs: Vec<Section>, addr: u64, size: u64, mut out: Vec<insid
     for i in 0..count {
         if !inside.fits(d, names, i * 4 + 4) || !inside.fits(d, order, i * 2 + 2) { break }
         let to = inside.u32_at(d, places + inside.u16_at(d, order + i * 2, false) * 4, false)
-        if to == 0 || (to >= addr && to - addr < size) { continue } // passed on to another library
+        if !runs(secs, to) { continue } // data, or passed on to another library
         let name_at = place(d, secs, inside.u32_at(d, names + i * 4, false))
-        out.push(inside.Symbol { addr: to, size: 0, name_at, name_len: inside.text_end(d, name_at, d.len()) - name_at, code: runs(secs, to) })
+        out.push(inside.Symbol { addr: to, size: 0, name_at, name_len: inside.text_end(d, name_at, d.len()) - name_at, code: true })
     }
 }
 
@@ -199,10 +200,10 @@ fn unwinding(d: [u8], secs: Vec<Section>, addr: u64, size: u64, machine: u64, mu
 }
 
 /// Puts the names and the sizes of functions together. What has no size ends where the next begins.
-fn sized(move all: Vec<inside.Symbol>, secs: Vec<Section>) -> Vec<inside.Symbol> {
+fn sized(move all: Vec<inside.Symbol>, secs: Vec<Section>, size: u64) -> Vec<inside.Symbol> {
     let known: Map<u64, u64> = Map.new()
     for s in all { if s.size > 0 { known.insert(s.addr, s.size) } }
-    let out = inside.tidy(move all)
+    let out = inside.tidy(move all, size)
     let end: u64 = 0
     let i = out.len()
     while i > 0 {
@@ -211,7 +212,7 @@ fn sized(move all: Vec<inside.Symbol>, secs: Vec<Section>) -> Vec<inside.Symbol>
         let home = s.addr
         for x in secs { if s.addr >= x.addr && s.addr - x.addr < x.size { home = x.addr + std.num.min(x.size, if x.in_memory > 0 { x.in_memory } else { x.size }) } }
         let next = if i + 1 < out.len() { std.num.min(end, home) } else { home }
-        if s.size == 0 { out[i].size = known.get(s.addr) ?? next.saturating_sub(s.addr) }
+        if s.size == 0 { out[i].size = std.num.min(known.get(s.addr) ?? next.saturating_sub(s.addr), size) }
         end = s.addr
     }
     out

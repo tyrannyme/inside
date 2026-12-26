@@ -85,6 +85,21 @@ fn clean(text: str) -> str {
     out
 }
 
+/// As many names as fit, and `…` for the others.
+fn whole(names: Vec<str>, width: u64, gap: str) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        let name = clean(names[i])
+        let more: u64 = if i + 1 < names.len() { 2 } else { 0 }
+        if columns(out) + columns(name) + gap.len() + more > width + gap.len() {
+            return if i == 0 { fit(name, width) } else { "$out …" }
+        }
+        if i > 0 { out.push(gap) }
+        out.push(name)
+    }
+    out
+}
+
 /// Breaks a text between words. Every line but the first starts with `indent` spaces.
 pub fn wrap(text: str, width: u64, indent: u64) -> str {
     let out = ""
@@ -138,14 +153,14 @@ pub fn technical(p: inside.Program, k: inside.Kind) -> Vec<str> {
 }
 
 /// `3 PNG pictures, 1 font`
-pub fn files_inside(p: inside.Program) -> str {
+pub fn files_inside(p: inside.Program) -> Vec<str> {
     let out: Vec<str> = []
     for n in technical(p, .Embedded) {
         let count: u64 = 0
         for x in p.parts { if x.kind == .Embedded && x.name == n { count += 1 } }
         out.push(if count == 1 { "1 $n" } else { "$count ${n}s" })
     }
-    std.text.join(out, ", ")
+    out
 }
 
 fn heading(l: Look, title: str, note: str) -> str {
@@ -160,7 +175,7 @@ pub fn title(path: str, p: inside.Program, l: Look) -> str {
     let what = "${if p.system == "" { "" } else { "${p.system} " }}${p.what}, ${p.machine} (${p.format})"
     let start: str = what[0..1].clone()
     let rest: str = what[1..what.len()].clone()
-    "${l.paint(BOLD, name)}${" ".repeat(l.width.saturating_sub(columns(name) + columns(size) + 1))}${l.paint(BOLD, size)}\n${l.paint(DIM, "${std.text.ascii_upper_str(start)}$rest")}\n"
+    "${l.paint(BOLD, name)}${" ".repeat(l.width.saturating_sub(columns(name) + columns(size) + 1))}${l.paint(BOLD, size)}\n${l.paint(DIM, "${if p.system == "macOS" || p.system == "iOS" { start } else { std.text.ascii_upper_str(start) }}$rest")}\n"
 }
 
 pub fn file_name(path: str) -> str {
@@ -189,13 +204,14 @@ pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     for k in kinds() {
         let size = p.total(k)
         if size == 0 { continue }
-        let text = if k == .Embedded { files_inside(p) } else { explain(k) }
-        let names = technical(p, k)
+        let names = if k == .Embedded { files_inside(p) } else { technical(p, k) }
+        let text = explain(k)
         if k == .Added && names.len() > 0 { text = names[0].clone() }
         let room = l.width.saturating_sub(33)
         let row = "${l.paint(color(k), "■")} ${left(label(k), 13)}${right(bytes(size), 8)}${right(percent(size, p.size), 6)}  "
-        if k == .Embedded || k == .Added || k == .Headers || k == .Padding { row.push(l.paint(DIM, fit(text, room))) }
-        else { row.push("${l.paint(DIM, left(text, 30))}${l.paint(DIM, fit(std.text.join(names, " "), room.saturating_sub(30)))}") }
+        if k == .Embedded { row.push(l.paint(DIM, whole(names, room, ", "))) }
+        else if k == .Added || k == .Headers || k == .Padding { row.push(l.paint(DIM, fit(text, room))) }
+        else { row.push("${l.paint(DIM, left(text, 30))}${l.paint(DIM, whole(names, room.saturating_sub(30), " "))}") }
         out.push("${row.trim_end()}\n")
     }
     if p.memory >= 1000000 { out.push("  ${l.paint(DIM, "Sets aside ${bytes(p.memory)} more of memory when it starts.")}\n") }
@@ -210,13 +226,17 @@ pub fn show(path: str, d: [u8], p: inside.Program, l: Look, all: bool) -> str {
 fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
     let count: u64 = 0
     let named: u64 = 0
-    for s in p.symbols { if s.code { count += 1; if s.name_len > 0 { named += 1 } } }
+    let known: u64 = 0
+    let known_names: u64 = 0
+    for s in p.symbols { if s.code { count += 1; known += s.size; if s.name_len > 0 { named += 1; known_names += s.size } } }
     let hidden = p.stripped && p.what != "kernel module"
-    if count == 0 {
+    let code = p.total_here(.Code)
+    // A few leftovers of the C library say nothing about the program.
+    if count == 0 || (hidden && known < code / 20) {
         return if p.what == "object file" || p.what == "crash dump" { "" }
             else if hidden { "\n${l.paint(BOLD, "Functions")}  ${l.paint(DIM, "hidden: this file was stripped of their names and places")}\n" } else { "" }
     }
-    let note = if !hidden { "${commas(count)} in all" } else if named == 0 { "${commas(count)}, names stripped" } else { "${commas(count)}, only ${commas(named)} still named" }
+    let note = if known < code / 10 * 9 { "${commas(count)} known, ${percent(known, code)} of the code" } else if !hidden { "${commas(count)} in all" } else if named == 0 { "${commas(count)}, names stripped" } else { "${commas(count)}, only ${commas(named)} still named" }
     let out = heading(l, "Biggest functions", note)
     let most: u64 = if all { count } else { 8 }
     for s in biggest_rows(p, true, most) { out.push(row(l, s.size, p.size, inside.summary.name_of(d, s))) }
@@ -229,7 +249,7 @@ fn functions(d: [u8], p: inside.Program, l: Look, all: bool) -> str {
 
     // Who the code is from, when at least two are named.
     let owners = inside.summary.owners(d, p)
-    if named * 2 >= count && owners.len() >= 2 {
+    if known_names >= code / 2 && owners.len() >= 2 {
         out.push(heading(l, "Code by where it's from", "going by names"))
         let shown: u64 = 0
         for o in owners {
@@ -253,7 +273,7 @@ fn libraries(p: inside.Program, l: Look) -> str {
     if p.what == "object file" || p.what == "crash dump" || p.what == "kernel module" { return "" }
     let title = "Loads when it starts"
     if p.libraries.len() == 0 { return "\n${l.paint(BOLD, title)}  ${l.paint(DIM, "nothing: it brings everything itself")}\n" }
-    let note = if p.loaded > 0 { "${p.libraries.len()} asked for, ${p.loaded} with theirs" } else { "${p.libraries.len()}, not checked here" }
+    let note = if p.loaded > 0 { "${p.libraries.len()} asked for, ${p.loaded} with theirs" } else if p.libraries[0].presence != .Unchecked { "${p.libraries.len()} asked for, none found" } else { "${p.libraries.len()}, not checked here" }
     let out = heading(l, title, note)
     let names: Vec<str> = []
     let missing: Vec<str> = []
@@ -278,11 +298,12 @@ fn some(names: Vec<str>, most: u64) -> str {
 fn cuts(p: inside.Program, l: Look) -> str {
     if p.what == "object file" || p.what == "crash dump" { return "" }
     let sum: u64 = 0
-    for c in p.cuts { sum += c.saves }
+    let shown: Vec<inside.Cut> = []
+    for c in p.cuts { if c.saves >= 500 { sum += c.saves; shown.push(c.clone()) } }
     if sum == 0 { return "\n${l.paint(BOLD, "Could go")}  ${l.paint(DIM, "nothing that can be told from outside")}\n" }
     let out = heading(l, "Could go", "${bytes(sum)} of ${bytes(p.size)}, ${percent(sum, p.size)}")
-    for c in p.cuts {
-        out.push("  ${l.paint(GREEN, right(bytes(c.saves), 8))}${right(percent(c.saves, p.size), 5)}  ${left(c.what, 18)}${l.paint(DIM, "${left(c.why, 33)}${c.how}")}\n")
+    for c in shown {
+        out.push("  ${l.paint(GREEN, right(bytes(c.saves), 8))}${right(percent(c.saves, p.size), 5)}  ${left(c.what, 18)}${l.paint(DIM, "${left(c.why, 31)}${whole(c.how.split(" "), l.width.saturating_sub(66), " ")}")}\n")
     }
     out
 }

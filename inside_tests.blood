@@ -1,0 +1,284 @@
+/// Tests for reading programs of all three systems, for adding up to the byte, and for surviving broken files.
+/// The programs are in `fixtures/`, and the numbers are what readelf, nm and llvm-readobj say about them.
+namespace inside_tests
+
+const FIXTURES: [str; 7] = ["linux", "linux-newer", "linux-stripped", "linux-ppc32", "windows.exe", "mac", "mac-universal"]
+
+fn bytes_of(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/$name")? }
+
+fn look(name: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { inside.NotAProgram } { inside.summary.read("fixtures/$name", d)? }
+
+/// Where the parts stop following each other, if they do.
+fn gap(p: inside.Program, size: u64) -> Option<u64> {
+    let at: u64 = 0
+    for x in p.parts {
+        if x.at != at || x.len == 0 { return .Some(at) }
+        at += x.len
+    }
+    if at == size { .None } else { .Some(at) }
+}
+
+fn size_of(p: inside.Program, part: str) -> u64 {
+    let sum: u64 = 0
+    for x in p.parts { if x.name == part { sum += x.len } }
+    sum
+}
+
+fn function(d: [u8], p: inside.Program, name: str) -> u64 {
+    for s in p.symbols { if inside.summary.name_of(d, s) == name { return s.size } }
+    0
+}
+
+fn saves(p: inside.Program, what: str) -> u64 {
+    for c in p.cuts { if c.what == what { return c.saves } }
+    0
+}
+
+test "every byte is counted once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for f in FIXTURES {
+            let d = bytes_of(f)?
+            let p = look(f, d)?
+            assert gap(p, d.len()) is .None
+            assert p.total(.Unknown) == 0
+        }
+    }
+}
+
+test "a linux program" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("linux")?
+        let p = look("linux", d)?
+        assert p.system == "Linux" && p.what == "program" && p.machine == "x86-64, 64-bit" && !p.stripped
+        assert size_of(p, ".text") == 217
+        assert function(d, p, "add_up") == 179 && function(d, p, "start") == 25 && function(d, p, "table") == 12000
+        assert p.memory == 20000
+        assert p.libraries.len() == 1 && p.libraries[0].name == "libnothere.so.1"
+        assert p.search == ["$$ORIGIN/lib"]
+        if std.os.target() is .Linux { assert p.libraries[0].presence != .Here }
+        assert saves(p, "Repeated data") == 3000
+        assert saves(p, "Names") == p.total(.Names) && saves(p, "Debug information") == p.total(.Debug)
+        assert p.total(.Embedded) == 512
+    }
+}
+
+test "a stripped program says so" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("linux-stripped")?
+        let p = look("linux-stripped", d)?
+        assert p.stripped && p.total(.Names) == 0 && p.total(.Debug) == 0
+        assert inside.screen.show("linux-stripped", d, p, inside.screen.Look {}, false).contains("this file was stripped")
+    }
+}
+
+test "an old processor, with its numbers the other way round" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("linux-ppc32")?
+        let p = look("linux-ppc32", d)?
+        assert p.machine == "PowerPC, 32-bit" && p.libraries.len() == 0 && p.system == ""
+        assert function(d, p, "add_up") == 204 && function(d, p, "from_library") == 4 && size_of(p, ".text") == 260
+    }
+}
+
+test "a windows program" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("windows.exe")?
+        let p = look("windows.exe", d)?
+        assert p.system == "Windows" && p.machine == "x86-64, 64-bit" && p.what == "command-line program"
+        assert size_of(p, ".text") == 246 && function(d, p, "add_up") == 208
+        assert p.libraries.len() == 1 && p.libraries[0].name == "nothere.dll" && p.libraries[0].presence == .Unchecked
+        assert saves(p, "Repeated data") == 3000 && p.total(.Embedded) == 512 && p.total(.Debug) > 0
+    }
+}
+
+test "a mac program" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("mac")?
+        let p = look("mac", d)?
+        assert p.system == "macOS" && p.machine == "ARM64, 64-bit" && !p.stripped
+        assert size_of(p, "__text") == 232 && function(d, p, "add_up") == 200 && function(d, p, "start") == 32
+        assert p.libraries.len() == 1 && p.libraries[0].name == "/usr/lib/libSystem.B.dylib"
+        assert p.total(.Signature) > 0 && p.remarks.len() == 1
+    }
+}
+
+test "a mac program for two processors" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("mac-universal")?
+        let p = look("mac-universal", d)?
+        let one = bytes_of("mac")?
+        assert p.machine == "2 processors" && function(d, p, "add_up") == 200
+        assert size_of(p, "__text") == 468
+        // Both are in there whole, so taking the other out leaves this one and a little rounding.
+        assert saves(p, "Other processors") < d.len() - one.len() && saves(p, "Repeated data") == 3000
+    }
+}
+
+test "two builds are compared" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let a = bytes_of("linux")?
+        let b = bytes_of("linux-newer")?
+        let p = look("linux", a)?
+        let q = look("linux-newer", b)?
+        let c = inside.compare.between(a, p, b, q)
+        assert c.blind == "" && c.things.len() == 2
+        assert c.things[0].name == "start" && c.things[0].before == .Some(25) && c.things[0].by() > 0
+        assert c.things[1].name == "brand_new" && c.things[1].before is .None
+        let text = inside.compare.show("linux", p, "linux-newer", q, c, inside.screen.Look {}, false)
+        assert text.contains("Grew") && text.contains("New") && !text.contains("Shrank")
+
+        // The other way round, and with itself.
+        let back = inside.compare.between(b, q, a, p)
+        assert back.things[1].after is .None && back.things[0].by() == 0 - c.things[0].by()
+        assert inside.compare.between(a, p, a, p).things.len() == 0
+        // Without names there's nothing to compare functions by.
+        let d = bytes_of("linux-stripped")?
+        assert inside.compare.between(a, p, d, look("linux-stripped", d)?).blind.contains("second")
+    }
+}
+
+test "the screen fits 80 columns" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for f in FIXTURES {
+            let d = bytes_of(f)?
+            let p = look(f, d)?
+            for line in inside.screen.show(f, d, p, inside.screen.Look {}, false).lines() { assert inside.screen.columns(line) < 80 }
+            let c = inside.compare.between(d, p, d, p)
+            for line in inside.compare.show(f, p, f, p, c, inside.screen.Look {}, false).lines() { assert inside.screen.columns(line) < 80 }
+        }
+    }
+}
+
+test "json has the same numbers" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let d = bytes_of("linux")?
+        let p = look("linux", d)?
+        let c = std.json.Cursor.new(inside.json.one("linux", d, p, false))
+        assert c.field("size")?.as_u64()? == d.len()
+        assert c.field("function_count")?.as_u64()? == 2
+    }
+}
+
+// ---- broken files ----
+
+test "a file cut short anywhere is still added up, or refused" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for f in FIXTURES {
+            let d = bytes_of(f)?
+            let len: u64 = 0
+            while len < d.len() {
+                let part: [u8] = d[0..len]
+                try {
+                    let p = look(f, part)?
+                    assert gap(p, len) is .None
+                    let _ = inside.screen.show(f, part, p, inside.screen.Look {}, false)
+                } catch { inside.NotAProgram { why } => { assert why != "" } }
+                len += if len < 1200 { 7u64 } else { 611u64 }
+            }
+        }
+    }
+}
+
+test "a file with wrong numbers in it is still added up, or refused" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1
+        for f in FIXTURES {
+            let whole = bytes_of(f)?
+            for round in 0u64..60 {
+                let d = whole.clone()
+                for _ in 0..round % 5 + 1 {
+                    x = x ^ x << 13
+                    x = x ^ x >> 7
+                    x = x ^ x << 17
+                    // Most of what steers the reading is near the start and the end.
+                    let near = match x % 4 { 0 => x / 4 % d.len(), 1 => d.len() - 1 - x / 4 % 2600, _ => x / 4 % 1200 }
+                    let value: u8 = match x >> 40 & 3 { 0 => 0u8, 1 => 255u8, 2 => 127u8, _ => (x >> 48 & 255).to_u8() }
+                    for i in near..std.num.min(near + (x >> 44 & 7) + 1, d.len()) { d[i] = value }
+                }
+                try {
+                    let p = look(f, d)?
+                    assert gap(p, d.len()) is .None
+                    let _ = inside.screen.show(f, d, p, inside.screen.Look {}, true)
+                    let _ = inside.compare.between(d, p, d, p)
+                } catch { inside.NotAProgram { why } => { assert why != "" } }
+            }
+        }
+    }
+}
+
+fn refused(d: [u8]) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    try { look("x", d)?; "" } catch { inside.NotAProgram { why } => why }
+}
+
+test "what isn't a program gets a clear answer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert refused(b"") == "is empty"
+        assert refused(b"Dear diary,\n") == "is a text file, not a program"
+        assert refused(b"#!/bin/sh\necho hi\n").contains("a script, run by /bin/sh")
+        assert refused(b"\x7fELF").contains("a program") || refused(b"\x7fELF").contains("text file")
+        assert refused(b"MZ").contains("cut short")
+        assert refused(b"\xca\xfe\xba\xbe\x00\x00\x00\x41\x00\x01").contains("Java")
+        assert refused(b"PK\x03\x04\x00\x00").contains("ZIP")
+        assert refused(b"\x01\x02\x00\x03") == "isn't a program for Linux, Windows or a Mac"
+    }
+}
+
+// ---- names ----
+
+test "names are made readable" {
+    let cases = [
+        (r#"blood$std.rt.cache_give$34d1d7f286a2529de44476fed10e4a16"#, "std.rt.cache_give"),
+        ("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE", "core::fmt::Formatter::pad"),
+        (r#"_ZN66_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h0123456789abcdefE"#, "<alloc::vec::Vec<T> as core::ops::drop::Drop>::drop"),
+        ("_RNvCs1234_7mycrate3foo", "mycrate::foo"),
+        ("_RNvMNtCs1234_4core3strNtB2_3Str3len", "<core::str::Str>::len"),
+        ("_RINvNtCs1234_4core3mem4swaphE", "core::mem::swap<u8>"),
+        ("_ZN3foo3bar3bazEiPKc", "foo::bar::baz"),
+        ("_ZNSt6vectorIiSaIiEE9push_backERKi", "std::vector<int, std::allocator<int>>::push_back"),
+        ("_ZN5ThingC1Ev", "Thing::Thing"),
+        ("_ZN5ThingD0Ev", "Thing::~Thing"),
+        ("_ZTV5Thing", "table of functions for Thing"),
+        ("_ZN12_GLOBAL__N_14workEv", "(private)::work"),
+        ("_ZlsRSoRK5Thing", "operator<<"),
+        ("?open@File@io@@QEAAXXZ", "io::File::open"),
+        ("sqlite3_open", "sqlite3_open"),
+        ("_Z", "_Z"),
+        ("_ZN999foo", "_ZN999foo"),
+        ("_RNvB_", "_RNvB_"),
+    ]
+    for (raw, want) in cases { assert inside.names.readable(raw) == want }
+}
+
+fn owner_of(raw: str) -> str {
+    let (from, to) = inside.names.owner(raw)
+    raw[from..to].clone()
+}
+
+test "names say where code is from" {
+    assert owner_of(r#"blood$std.rt.cache_give$34d1d7f286a2529de44476fed10e4a16"#) == "std.rt"
+    assert owner_of(r#"blood$std.Map.get$34d1d7f286a2529de44476fed10e4a16"#) == "std"
+    assert owner_of("_ZN4core3fmt9Formatter3pad17h0123456789abcdefE") == "core"
+    assert owner_of(r#"_ZN66_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h0123456789abcdefE"#) == "alloc"
+    assert owner_of("_RNvMNtCs1234_4core3strNtB2_3Str3len") == "core"
+    assert owner_of("github.com/someone/thing.(*Type).run") == "github.com/someone/thing"
+    assert owner_of("sqlite3_open") == ""
+}
+
+test "the same function is found again in the next build" {
+    let one: [u8] = b"_ZN3foo3bar17h0123456789abcdefE"
+    let two: [u8] = b"_ZN3foo3bar17hfedcba9876543210E"
+    assert inside.compare.lasting(one) == inside.compare.lasting(two)
+    assert inside.compare.lasting(b"plain") == b"plain"
+}
+
+test "sizes read well" {
+    assert inside.screen.bytes(0) == "0 B" && inside.screen.bytes(999) == "999 B" && inside.screen.bytes(1000) == "1.0 KB"
+    assert inside.screen.bytes(102328) == "102 KB" && inside.screen.bytes(999499) == "999 KB" && inside.screen.bytes(999500) == "1.0 MB"
+    assert inside.screen.commas(1234567) == "1,234,567" && inside.screen.commas(12) == "12"
+    assert inside.screen.percent(1, 1000) == "<1%" && inside.screen.percent(999, 1000) == ">99%" && inside.screen.percent(5, 5) == "100%"
+}
+
+test "names can't play tricks on the terminal" {
+    assert inside.screen.fit("a\u{1b}[31mb", 20) == "a?[31mb"
+    assert inside.screen.fit("abcdefghij", 5) == "ab…ij"
+}

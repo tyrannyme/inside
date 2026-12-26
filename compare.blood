@@ -191,7 +191,10 @@ fn list(changes: Vec<Change>, title: str, l: inside.screen.Look, most: u64, all:
         if count > most && !all { rest += c.by(); continue }
         let sizes = match (c.before, c.after) {
             (.Some(a), .Some(b)) => "${inside.screen.bytes(a)} → ${inside.screen.bytes(b)}",
-            _ => "",
+            // Those lists already say it in their title.
+            _ if title == "New" || title == "Gone" => "",
+            (.None, _) => "new",
+            _ => "gone",
         }
         let room = l.width.saturating_sub(14 + (if sizes == "" { 0u64 } else { 22u64 }))
         let name = inside.screen.fit("${c.name}${if c.code { "" } else { " (data)" }}", room)

@@ -11,6 +11,7 @@ pub fn read(path: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.En
         else if inside.macho.is_macho(d) { inside.macho.read(d)? }
         else if inside.pe.is_pe(d) { inside.pe.read(d)? }
         else { fail inside.NotAProgram { why: other(d) } }
+    if p.memory > 1u64 << 47 { p.memory = 0 } // more than a processor can reach, so it's a broken number
     let runs = p.what != "object file" && p.what != "crash dump"
     inside.contents.look(d, mut p)
     if !runs { p.cuts.clear() }
@@ -18,7 +19,7 @@ pub fn read(path: str, d: [u8]) -> inside.Program needs { std.sys.Fs, std.sys.En
     let after = p.total(.Added)
     if after > 0 {
         for x in mut p.parts { if x.kind == .Added { x.name = inside.files.added(d, x.at); break } }
-        if p.cuts.len() > 0 { p.remarks.push("strip can cut off what was added to the end, and break it.") }
+        if (p.cuts.any() { c => c.how.starts_with("strip") }) { p.remarks.push("strip can cut off what was added to the end, and break it.") }
     }
     p.cuts.sort_by() { a, b => b.saves.cmp(a.saves) }
     inside.libraries.check(path, d, mut p)
@@ -44,7 +45,7 @@ fn other(d: [u8]) -> str {
 fn empty_space(mut p: inside.Program) {
     let needed: u64 = match p.format { "PE" => 511, "Mach-O" => 16383, _ => 63 }
     let sum: u64 = 0
-    for x in p.parts { if x.kind == .Padding { sum += x.len.saturating_sub(needed) } }
+    for x in p.parts { if x.kind == .Padding && x.at >= p.from && x.at < p.to { sum += x.len.saturating_sub(needed) } }
     if sum >= 1024 { p.cuts.push(inside.Cut { what: "Empty space", why: "unused, between parts", how: "rebuild", saves: sum }) }
 }
 

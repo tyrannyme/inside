@@ -39,6 +39,8 @@ pub fn read_universal(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     let m = slices[main]
     let p = read(d[m.at..m.at + m.len])?
     p.size = d.len()
+    p.from = m.at
+    p.to = m.at + m.len
     for s in mut p.symbols { if s.name_len > 0 { s.name_at += m.at } }
     let kinds: Vec<str> = []
     let others: u64 = 0
@@ -55,7 +57,7 @@ pub fn read_universal(d: [u8]) -> inside.Program fails { inside.NotAProgram } {
     for x in mut p.parts { if x.kind == .Unknown && x.at >= last { x.kind = .Added } }
     if slices.len() > 1 {
         p.remarks.push("It holds the same program for ${slices.len()} processors: ${std.text.join(kinds, ", ")}. Functions and libraries are those for ${processor(m.cpu)}.")
-        p.cuts.push(inside.Cut { what: "Other processors", why: "if it only has to run on ${processor(m.cpu)}", how: "lipo -thin", saves: others })
+        p.cuts.push(inside.Cut { what: "Other processors", why: "if you only need ${processor(m.cpu)}", how: "lipo -thin ${if m.cpu == 0x0100000c { "arm64" } else if m.cpu == 0x01000007 { "x86_64" } else { "" }}", saves: others })
     }
     p.machine = "${slices.len()} processors"
     p
@@ -195,12 +197,15 @@ fn names_of(d: [u8], table: (u64, u64, u64, u64), big: bool, wide: bool, section
         if type & 0xe0 != 0 || type & 1 == 0 { removable += each + (if inside.u32_at(d, at, big) > 0 { len + 1 } else { 0u64 }) }
         let home = inside.u8_at(d, at + 5)
         if type & 0xe0 != 0 || type & 0x0e != 0x0e || home == 0 || home > sections.len() { continue }
-        if len == 0 || name_at == table.2 { continue }
         let code = sections[home - 1].2
-        if code && !(type & 1 != 0 && len == 20 && d[name_at..name_at + len] == b"__mh_execute_header") { any = true }
+        // How big data is can't be told from where the next name is: most data has no name.
+        if len == 0 || name_at == table.2 || !code { continue }
+        // The linker's own name for the start of the file is there even when all others are gone.
+        if d[name_at..name_at + len] == b"__mh_execute_header" { continue }
+        any = true
         // Swift, C and the linker put a `_` before every name.
         let lead: u64 = if d[name_at] == '_' && len > 1 { 1 } else { 0 }
-        all.push(inside.Symbol { addr: if wide { inside.u64_at(d, at + 8, big) } else { inside.u32_at(d, at + 8, big) }, size: 0, name_at: name_at + lead, name_len: len - lead, code })
+        all.push(inside.Symbol { addr: if wide { inside.u64_at(d, at + 8, big) } else { inside.u32_at(d, at + 8, big) }, size: 0, name_at: name_at + lead, name_len: len - lead, code: true })
     }
     p.stripped = !any && !(p.what == "object file")
     p.symbols = all
@@ -219,7 +224,7 @@ fn add_starts(d: [u8], starts: (u64, u64), start: u64, sections: Vec<(u64, u64, 
         addr = addr.wrapping_add(step)
         all.push(inside.Symbol { addr, size: 0, name_at: 0, name_len: 0, code: true })
     }
-    let out = inside.tidy(move all)
+    let out = inside.tidy(move all, d.len())
     let i = out.len()
     let next: u64 = std.u64.MAX
     while i > 0 {
@@ -227,7 +232,7 @@ fn add_starts(d: [u8], starts: (u64, u64), start: u64, sections: Vec<(u64, u64, 
         let s = out[i]
         let home = s.addr
         for x in sections { if s.addr >= x.0 && s.addr - x.0 < x.1 { home = x.0.saturating_add(x.1) } }
-        out[i].size = std.num.min(next, home).saturating_sub(s.addr)
+        out[i].size = std.num.min(std.num.min(next, home).saturating_sub(s.addr), d.len())
         next = s.addr
     }
     p.symbols = out
