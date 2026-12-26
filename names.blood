@@ -19,6 +19,8 @@ fn is_digit(b: u64) -> bool { b >= '0' && b <= '9' }
 /// Reads a number and moves past it.
 fn number(d: [u8], mut at: u64) -> u64 {
     let n: u64 = 0
+    // No length starts with a 0, so that's all of it, and what follows is something else.
+    if inside.u8_at(d, at) == '0' { at += 1; return 0 }
     while is_digit(inside.u8_at(d, at)) && n < 1000000 {
         n = n * 10 + (inside.u8_at(d, at) - '0')
         at += 1
@@ -349,7 +351,7 @@ fn from_cpp(raw: [u8]) -> str {
     let c = Cursor { at: if raw[1] == '_' { 3 } else { 2 } }
     let out = cpp_encoding(raw, mut c)
     if c.bad || out == "" { return "" }
-    out.replace("std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>", "std::string").replace("std::__cxx11::", "std::").replace("std::__1::", "std::")
+    out.replace(HERE, "").replace("std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>", "std::string").replace("std::__cxx11::", "std::").replace("std::__1::", "std::")
 }
 
 fn cpp_encoding(d: [u8], mut c: Cursor) -> str {
@@ -521,6 +523,11 @@ fn cpp_arg_list(d: [u8], mut c: Cursor, mut all: Vec<str>) {
             c.depth = c.depth.saturating_sub(1)
         }
         else if b == 'L' { c.at += 1; all.push(cpp_literal(d, mut c)) }
+        else if starts(d, c.at, b"XadL") { // where a function is
+            c.at += 4
+            all.push(cpp_literal(d, mut c))
+            if !eat(d, mut c, 'E') { c.bad = true }
+        }
         else if b == 'X' { c.bad = true } // a sum or such, worked out by the compiler
         else { all.push(cpp_type(d, mut c)) }
     }
@@ -542,6 +549,14 @@ fn cpp_literal(d: [u8], mut c: Cursor) -> str {
     if type == "bool" { if value == "1" { "true" } else { "false" } } else if value == "" { type } else { value.replace("n", "-") }
 }
 
+/// Marks where a `*` goes in the type of a function, which isn't at its end.
+const HERE: str = "\u{1}"
+
+fn cpp_pointer(d: [u8], mut c: Cursor, sign: str) -> str {
+    let of = cpp_type(d, mut c)
+    if of.contains(HERE) { of.replace(HERE, "($sign)") } else { "$of$sign" }
+}
+
 fn cpp_type(d: [u8], mut c: Cursor) -> str {
     if !enter(mut c) { return "" }
     let b = next(d, mut c)
@@ -553,9 +568,9 @@ fn cpp_type(d: [u8], mut c: Cursor) -> str {
     if simple != "" { c.depth = c.depth.saturating_sub(1); return simple }
     let add = true
     let out = match b {
-        'P' => "${cpp_type(d, mut c)}*",
-        'R' => "${cpp_type(d, mut c)}&",
-        'O' => "${cpp_type(d, mut c)}&&",
+        'P' => cpp_pointer(d, mut c, "*"),
+        'R' => cpp_pointer(d, mut c, "&"),
+        'O' => cpp_pointer(d, mut c, "&&"),
         'K' => "${cpp_type(d, mut c)} const",
         'V' | 'r' => { eat(d, mut c, 'K'); cpp_type(d, mut c) },
         'F' => {
@@ -563,7 +578,7 @@ fn cpp_type(d: [u8], mut c: Cursor) -> str {
             let gives = cpp_type(d, mut c)
             let takes: Vec<str> = []
             while !c.bad && !eat(d, mut c, 'E') { if !eat(d, mut c, 'R') && !eat(d, mut c, 'O') || inside.u8_at(d, c.at) != 'E' { takes.push(cpp_type(d, mut c)) } }
-            "$gives (${if takes.len() == 1 && takes[0] == "void" { "" } else { std.text.join(takes, ", ") }})"
+            "${gives.replace(HERE, "")} $HERE(${if takes.len() == 1 && takes[0] == "void" { "" } else { std.text.join(takes, ", ").replace(HERE, "") }})"
         },
         'A' => {
             let n = number(d, mut c.at)
