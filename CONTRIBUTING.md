@@ -12,7 +12,7 @@ Running, changing or taking apart programs is out of scope. What the file doesn'
 
 ## Setup
 
-You need Linux on x86-64, Clang 16 or newer, and Blood 0.0.23. `blood guide` explains the language.
+You need Linux on x86-64, Clang 16 or newer, and Blood 0.0.25. `blood guide` explains the language.
 
 - `model.blood`: what a program is made of, the same for every system.
 - `elf.blood`, `pe.blood`, `macho.blood`: read programs for Linux, Windows and Macs.

@@ -120,7 +120,7 @@ On a 12-core desktop that was busy with other work, with the file already in mem
 
 ## Build it yourself
 
-It is written in [Blood](https://blood-lang.org), a language in early pre-alpha. You need Blood 0.0.23 and Clang 16 or newer.
+It is written in [Blood](https://blood-lang.org), a language in early pre-alpha. You need Blood 0.0.25 and Clang 16 or newer.
 
 ```sh
 blood test
