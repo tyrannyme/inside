@@ -69,7 +69,7 @@ Say what changed and why, and add a test when behaviour changes. **Never attach 
 
 ## Releases
 
-Set the version in `package.blood` and `main.blood`, commit, and push a matching tag such as `v0.1.0`. GitHub Actions builds and tries the program on every system, then publishes it. If one of them fails, nothing is published.
+Set the version in `package.blood` and `main.blood`, commit, and push a matching tag such as `v0.1.0`. GitHub Actions builds and tries the program on Linux and Windows and publishes both, or neither if one fails. The Mac file is added once it is built and tried too.
 
 ## Security
 

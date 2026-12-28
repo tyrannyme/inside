@@ -3,6 +3,13 @@ name: Build
 
 on:
   workflow_call:
+    inputs:
+      linux_and_windows:
+        type: boolean
+        default: true
+      mac:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -14,6 +21,7 @@ env:
 
 jobs:
   linux:
+    if: inputs.linux_and_windows
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -53,6 +61,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: inputs.mac
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -70,6 +79,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: inputs.linux_and_windows
     needs: linux
     runs-on: windows-2025
     timeout-minutes: 10

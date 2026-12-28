@@ -1,4 +1,4 @@
-<p align="center"><img alt="inside" src=".github/banner.png" width="1280"></p>
+<p align="center"><img alt="inside reveals a program's contents as coloured boxes, with removable parts in red." src=".github/banner.png" width="1280"></p>
 
 # inside
 
