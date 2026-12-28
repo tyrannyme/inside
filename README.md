@@ -1,8 +1,11 @@
+<p align="center"><img alt="inside" src=".github/banner.png" width="1280"></p>
+
 # inside
 
 Shows what's inside a program, and what could go.
 
 <p align="center">
+  <a href="https://github.com/tyrannyme/inside/actions/workflows/ci.yml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/tyrannyme/inside/ci.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="CI status" src="https://shieldcn.dev/github/tyrannyme/inside/ci.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
   <a href="https://blood-lang.org"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/written%20in-Blood-F81D3B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written%20in-Blood-F81D3B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
   <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/license-MIT-71717A.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="MIT license" src="https://shieldcn.dev/badge/license-MIT-71717A.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
 </p>
@@ -11,7 +14,7 @@ Shows what's inside a program, and what could go.
 
 That is `rustup`, as downloaded. It holds two whole cryptography libraries, AWS-LC and OpenSSL, and each brings about 680 KB of code just for AES-GCM on processors with AVX-512.
 
-`inside` reads programs and libraries for Linux, Windows and Macs, on any of them it's built for. On the map:
+`inside` reads programs and libraries for Linux, Windows and Macs, on any of the three. On the map:
 
 - a bigger box takes more of the file;
 - red could go, and the program would still run.
@@ -19,6 +22,41 @@ That is `rustup`, as downloaded. It holds two whole cryptography libraries, AWS-
 Every byte is counted once, and the parts add up to the size of the file. What it can't explain, it calls unexplained.
 
 It is free, it runs on your machine, and it only reads. It never runs or changes the file, and never uses the network.
+
+## Install
+
+**Linux** on x86-64, with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35 and later):
+
+```sh
+curl -fsSLO https://github.com/tyrannyme/inside/releases/latest/download/inside-linux-x86_64.tar.gz
+tar -xzf inside-linux-x86_64.tar.gz
+install -Dm755 inside-linux-x86_64/inside ~/.local/bin/inside
+```
+
+**Mac** with Apple silicon (not Intel), on macOS 15 or newer:
+
+```sh
+curl -fsSLO https://github.com/tyrannyme/inside/releases/latest/download/inside-macos-arm64.tar.gz
+tar -xzf inside-macos-arm64.tar.gz
+mkdir -p ~/.local/bin && cp inside-macos-arm64/inside ~/.local/bin/
+```
+
+If your terminal then can't find `inside`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new one.
+
+**Windows** 10 or 11, 64-bit, in PowerShell:
+
+```powershell
+curl.exe -fsSLO https://github.com/tyrannyme/inside/releases/latest/download/inside-windows-x86_64.zip
+Expand-Archive inside-windows-x86_64.zip .
+Copy-Item inside-windows-x86_64\inside.exe $env:LOCALAPPDATA\Microsoft\WindowsApps
+```
+
+The last line uses a folder where Windows already looks for programs. Any other folder on your `PATH` works too.
+
+`inside` isn't signed, so your system can't tell who made it. The commands above normally run without a warning. If you download it with a browser instead, macOS and Windows may block it. To allow it, run one of these on the unpacked program:
+
+- Mac: `xattr -d com.apple.quarantine inside`
+- Windows: `Unblock-File inside.exe`
 
 ## Use
 
@@ -123,12 +161,13 @@ On a 12-core desktop that was busy with other work, with the file already in mem
 It is written in [Blood](https://blood-lang.org), a language in early pre-alpha. You need Blood 0.0.25 and Clang 16 or newer.
 
 ```sh
+git clone https://github.com/tyrannyme/inside.git
+cd inside
 blood test
 blood build --release -o inside
-install -Dm755 inside ~/.local/bin/inside
 ```
 
-It has only been built and run on Linux so far.
+That works on Linux and Macs. Blood's Windows version is still experimental, so `inside.exe` starts on Linux and is finished on Windows: see [CONTRIBUTING.md](CONTRIBUTING.md#windows).
 
 ## Contributing and security
 

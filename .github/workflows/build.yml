@@ -1,0 +1,93 @@
+# Checks, builds and tries inside on every system. CI and releases both use this.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The first keeps it working on older processors, the second on glibc older than 2.36.
+  BLOOD_CPU: generic
+  BLOOD_NO_RELR: 1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/install-blood.sh
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build --release -o inside
+
+      # The README promises glibc 2.34, which is what Rocky Linux 9 has.
+      - name: Check it starts with glibc 2.34
+        run: |
+          docker run --rm -v "$PWD/inside:/inside:ro" rockylinux:9 sh -c 'ldd --version | head -n 1; /inside /inside' | tee started
+          grep -q "^Linux program, x86-64" started
+
+      - run: python3 .github/smoke-test.py ./inside
+      - name: Compare it with readelf, nm, strip and llvm-readobj
+        run: |
+          PATH="$(llvm-config-18 --bindir):$PATH"
+          command -v readelf nm strip llvm-readobj
+          python3 .github/against-tools.py ./inside fixtures/linux* fixtures/mac* fixtures/*.exe fixtures/*.dll ./inside /usr/bin/git /usr/bin/bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inside-linux-x86_64
+          path: inside
+          if-no-files-found: error
+
+      - name: Write the code for Windows
+        run: blood build --release --emit ir --target x86_64-pc-windows-msvc -o ir
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ir
+          path: ir
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/install-blood.sh
+      - run: blood test
+      - run: blood build --release -o inside
+      - run: python3 .github/smoke-test.py ./inside
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inside-macos-arm64
+          path: inside
+          if-no-files-found: error
+
+  windows:
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-ir
+          path: ir
+      - run: .github/build-windows.sh ir
+      - run: python .github/smoke-test.py ./inside.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inside-windows-x86_64
+          path: inside.exe
+          if-no-files-found: error
