@@ -2,4 +2,8 @@
 *.o
 *.obj
 *.pdb
+*.lib
+*.exp
 /inside
+/inside.exe
+/ir/

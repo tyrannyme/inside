@@ -82,6 +82,8 @@ fn open(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError }
 
 fn look() -> inside.screen.Look needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
     if !std.sys.Stdio.is_tty(1) { return inside.screen.Look {} }
+    // A Windows console shows the codes for colours as text, unless it is told not to.
+    if std.os.target() is .Windows && !std.sys.enable_vt_out() { return inside.screen.Look {} }
     let wide = try { std.os.term_winsize(1)?.cols.to_u64() } catch { std.os.Errno { .. } => 80 }
     inside.screen.Look { width: std.num.clamp(if wide == 0 { 80 } else { wide }, 60, 100), rich: std.sys.Env.var("COLORTERM") is .Some(_), color: std.sys.Env.var("NO_COLOR") is .None && std.sys.Env.var("TERM") != .Some("dumb") }
 }
