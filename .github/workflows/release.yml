@@ -59,7 +59,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" out/*.tar.gz out/*.zip out/checksums.txt \
             --title "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --notes "For Linux on x86-64 with glibc 2.34 or newer, Macs with Apple silicon on macOS 15 or newer, and 64-bit Windows 10 or 11. The [README](https://github.com/$GITHUB_REPOSITORY#install) says how to install it. The file for Macs is built separately, and can come a little later."
+            --notes "For Linux on x86-64 with glibc 2.34 or newer, Macs on macOS 15 or newer, and 64-bit Windows 10 or 11. The [README](https://github.com/$GITHUB_REPOSITORY#install) says how to install it. The files for Macs are built separately, and can come a little later."
 
   # GitHub's Macs can take long to start, so the other two don't wait for them.
   build-mac:
@@ -83,20 +83,36 @@ jobs:
       - run: .github/install-blood.sh # for its licences
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: inside-macos-arm64
-          path: out/inside-macos-arm64
+          pattern: inside-macos-*
+          path: out
 
-      - name: Package it and add it to the release
+      - name: Package them and add them to the release
         working-directory: out
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          chmod 755 inside-macos-arm64/inside
-          cp ../LICENSE inside-macos-arm64/
-          cp ~/.blood/default/LICENSE inside-macos-arm64/LICENSE-blood.txt
-          cp ~/.blood/default/UNICODE-LICENSE.txt inside-macos-arm64/LICENSE-unicode.txt
-          tar -czf inside-macos-arm64.tar.gz inside-macos-arm64
           gh release download "$GITHUB_REF_NAME" --pattern checksums.txt
-          sha256sum inside-macos-arm64.tar.gz | tee -a checksums.txt
-          gh release upload "$GITHUB_REF_NAME" inside-macos-arm64.tar.gz checksums.txt --clobber
+          sed -i '/ inside-macos-/d' checksums.txt
+          for dir in inside-macos-arm64 inside-macos-x86_64; do
+            chmod 755 "$dir/inside"
+            cp ../LICENSE "$dir/"
+            cp ~/.blood/default/LICENSE "$dir/LICENSE-blood.txt"
+            cp ~/.blood/default/UNICODE-LICENSE.txt "$dir/LICENSE-unicode.txt"
+            tar -czf "$dir.tar.gz" "$dir"
+            sha256sum "$dir.tar.gz" | tee -a checksums.txt
+          done
+          gh release upload "$GITHUB_REF_NAME" inside-macos-*.tar.gz checksums.txt --clobber
+
+  mac-again:
+    needs: build-mac
+    if: ${{ always() && needs.build-mac.result != 'success' && github.run_attempt < 20 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run again.yml --ref main -f run="$GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

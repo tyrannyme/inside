@@ -3,7 +3,7 @@
 /// It reads programs and libraries for Linux, Windows and Macs. It never runs or changes them.
 namespace inside
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 const USAGE: str = "inside: see what's inside a program, and what could go
 

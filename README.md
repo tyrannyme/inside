@@ -33,12 +33,12 @@ tar -xzf inside-linux-x86_64.tar.gz
 install -Dm755 inside-linux-x86_64/inside ~/.local/bin/inside
 ```
 
-**Mac** with Apple silicon (not Intel), on macOS 15 or newer:
+**Mac**, with Apple silicon or Intel, on macOS 15 or newer:
 
 ```sh
-curl -fsSLO https://github.com/tyrannyme/inside/releases/latest/download/inside-macos-arm64.tar.gz
-tar -xzf inside-macos-arm64.tar.gz
-mkdir -p ~/.local/bin && cp inside-macos-arm64/inside ~/.local/bin/
+curl -fsSLO https://github.com/tyrannyme/inside/releases/latest/download/inside-macos-$(uname -m).tar.gz
+tar -xzf inside-macos-$(uname -m).tar.gz
+mkdir -p ~/.local/bin && cp inside-macos-$(uname -m)/inside ~/.local/bin/
 ```
 
 If your terminal then can't find `inside`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new one.
@@ -158,7 +158,7 @@ On a 12-core desktop that was busy with other work, with the file already in mem
 
 ## Build it yourself
 
-It is written in [Blood](https://blood-lang.org), a language in early pre-alpha. You need Blood 0.0.25 and Clang 16 or newer.
+It is written in [Blood](https://blood-lang.org), a language in early pre-alpha. You need Blood 0.0.28 and Clang 16 or newer.
 
 ```sh
 git clone https://github.com/tyrannyme/inside.git

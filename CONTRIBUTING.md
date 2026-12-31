@@ -12,7 +12,7 @@ Running, changing or taking apart programs is out of scope, and so is using the 
 
 ## Setup
 
-You need Linux on x86-64 or a Mac with Apple silicon, Clang 16 or newer, Python 3 for the checks, and Blood 0.0.25. `.github/install-blood.sh` installs that version of Blood with its own installer. `blood guide` explains the language.
+You need Linux on x86-64 or a Mac with Apple silicon, Clang 16 or newer, Python 3 for the checks, and Blood 0.0.28. `.github/install-blood.sh` installs that version of Blood with its own installer. `blood guide` explains the language.
 
 - `model.blood`: what a program is made of, the same for every system.
 - `elf.blood`, `pe.blood`, `macho.blood`: read programs for Linux, Windows and Macs.
@@ -69,7 +69,7 @@ Say what changed and why, and add a test when behaviour changes. **Never attach 
 
 ## Releases
 
-Set the version in `package.blood` and `main.blood`, commit, and push a matching tag such as `v0.1.0`. GitHub Actions builds and tries the program on Linux and Windows and publishes both, or neither if one fails. The Mac file is added once it is built and tried too.
+Set the version in `package.blood` and `main.blood`, commit, and push a matching tag such as `v0.1.0`. GitHub Actions builds and tries the program on Linux and Windows and publishes both, or neither if one fails. The files for both kinds of Mac are added once they are built and tried too. When GitHub has no Mac free, the workflow asks again by itself.
 
 ## Security
 
